@@ -1,0 +1,226 @@
+// lz4write.nv — the frame writer: content in, frame bytes out, into a
+// buffer the caller sized.
+//
+// THE MIRROR OF `lz4read`.  The host pushes content in and takes frame
+// bytes out, and the writer is a value that is threaded forward.  The
+// matcher table is the largest thing in it, and it is the caller's —
+// `lz4block.table` is where the size is chosen and the trade is
+// explained.
+//
+// WHAT IS BEING PROMISED, AND WHAT IS NOT.  One greedy hash-chain match
+// finder; no lazy matching, no optimal parsing.  Blocks are the
+// descriptor's maximum size or the content, whichever is smaller; no
+// content-aware splitting.  A block that did not compress is stored,
+// which is what makes `frame_bound` a real bound rather than an
+// estimate.  Any frame this writes a reference decoder reads; whether
+// it is the smallest such frame is a different question and the README
+// answers it honestly.
+//
+// THE DESCRIPTOR IS DECIDED ONCE, BEFORE THE FIRST BYTE.  Every option
+// in it — the block maximum, block independence, the two checksums, a
+// declared content size, a dictionary identifier — has to be written
+// into the header before any content has been seen, so it is a
+// parameter of `writer` rather than something set later.  That is the
+// format's constraint, not this package's, and it is why `with_`
+// functions on a writer would be a lie: by the time one could be
+// called, the header is already in the caller's hands.
+//
+// BLOCK INDEPENDENCE IS THE CHOICE WITH A COST ON BOTH SIDES.  Clear,
+// and each block matches into the 64 KiB before it: a few percent
+// better, and the frame cannot be decoded from the middle or in
+// parallel.  Set, and each block stands alone.  A caller writing a log
+// that something will seek into wants it set; a caller writing a
+// tarball wants it clear.
+
+use lz4frame
+use lz4block
+
+// A writer mid-frame.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 12)
+//         Ok(w)  => println("${lz4write.taken(w)}")         // 0
+//         Err(_) => println("bad table size")
+// ```
+pub struct Lz4Writer
+    // The descriptor this frame was opened with, unchanged.
+    frame: Lz4FrameHeader
+    // Where the machine is: before the header, mid-block, done.
+    state: Int
+    // Content accepted but not yet packed into a block.
+    pending: Bytes
+    // The matcher, threaded from block to block.  Reset between blocks
+    // when the descriptor declared independence, which is what makes
+    // that flag true rather than merely claimed.
+    table: Lz4Table
+    // The running XXH32 over the content, when the descriptor asked for
+    // a content checksum.
+    check: Lz4Xxh32
+    // Content bytes taken so far.
+    taken: Int
+    // Frame bytes produced so far.
+    written: Int
+
+// A writer at the start of a frame.
+//
+// `table_log` sizes the matcher: 12 is the reference encoder's fast
+// mode and fits in a processor's cache, 16 finds more matches and does
+// not.  `Lz4BadParameter` outside `10 ..= 20`.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 21)
+//         Ok(_)  => println("opened")
+//         Err(_) => println("bad table size")               // this one
+// ```
+pub fn writer(h: Lz4FrameHeader, table_log: Int) -> Result<Lz4Writer, Lz4Fault>
+    todo("lz4-nv.lz4write.writer")
+
+// Push content in; get back the writer and whatever frame bytes are
+// finished.
+//
+// The first call emits the magic and the descriptor; after that a call
+// emits a block whenever the descriptor's maximum size has accumulated,
+// and nothing otherwise.  There is no relationship between input length
+// and output length.
+//
+// A block that compressed to more than it started as is written
+// STORED, with the top bit of its size field set.  That is not a
+// failure — it is the format's answer for incompressible data, and it
+// is what makes `frame_bound` a bound rather than a hope.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 12)
+//         Err(_) => println("bad table size")
+//         Ok(w)  =>
+//             let (_, out) = lz4write.push(w, bytes.zeros(0))
+//             println("${bytes.len(out) >= 0}")             // true
+// ```
+pub fn push(w: Lz4Writer, chunk: Bytes) -> (Lz4Writer, Bytes)
+    todo("lz4-nv.lz4write.push")
+
+// Close the frame: the last block, the end mark, and the content
+// checksum if the descriptor asked for one.
+//
+// `Lz4ContentSizeMismatch` when the descriptor declared a size the
+// content did not match — the writer will not emit a frame it knows is
+// wrong.  Otherwise the frame is complete and a reference decoder reads
+// it.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 12)
+//         Err(_) => println("bad table size")
+//         Ok(w)  =>
+//             match lz4write.close(w)
+//                 Ok(_)  => println("a frame")              // this one
+//                 Err(_) => println("declared size not met")
+// ```
+pub fn close(w: Lz4Writer) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4write.close")
+
+// Content bytes taken so far.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 12)
+//         Ok(w)  => println("${lz4write.taken(w)}")         // 0
+//         Err(_) => println("bad table size")
+// ```
+pub fn taken(w: Lz4Writer) -> Int
+    todo("lz4-nv.lz4write.taken")
+
+// Content bytes accepted but not yet packed into a block.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4write.writer(lz4frame.default_header(), 12)
+//         Ok(w)  => println("${lz4write.pending(w)}")       // 0
+//         Err(_) => println("bad table size")
+// ```
+pub fn pending(w: Lz4Writer) -> Int
+    todo("lz4-nv.lz4write.pending")
+
+// Compress a whole buffer into a whole frame.
+//
+// `writer` + one `push` + `close`, for the caller who has the bytes and
+// wants the bytes.  Declares the content size, because it knows it.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4write.compress(bytes.zeros(0), lz4frame.default_header())
+//         Ok(_)  => println("a frame")                      // this one
+//         Err(_) => println("refused")
+// ```
+pub fn compress(data: Bytes, h: Lz4FrameHeader) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4write.compress")
+
+// The largest frame `n` content bytes can produce under this
+// descriptor.
+//
+// A real bound rather than an estimate: a block that does not compress
+// is stored, so the worst case is the header, four bytes of size field
+// per block, the content, the end mark, and the checksums the
+// descriptor asked for.  Data designed to defeat the matcher reaches it
+// and does not exceed it.
+//
+// The descriptor is a parameter because the block maximum changes the
+// answer: 64 KiB blocks cost four bytes of size field per 64 KiB and
+// 4 MiB blocks cost four per 4 MiB.
+//
+// ```novo
+// use lz4write
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4write.frame_bound(0, lz4frame.default_header()) > 0}")
+//     // true
+// ```
+pub fn frame_bound(n: Int, h: Lz4FrameHeader) -> Int
+    todo("lz4-nv.lz4write.frame_bound")
+
+// A skippable frame carrying arbitrary bytes.
+//
+// The format's one extension point, and the only way to put something
+// in a `.lz4` file that a reader will pass over: an index, a provenance
+// record, an application's own header.  `tag` is the four-bit value in
+// the magic's low nibble.
+//
+// `Lz4BadParameter` for a tag outside `0 ..= 15`.
+//
+// ```novo
+// use lz4write
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4write.skippable_frame(14, bytes.zeros(8))
+//         Ok(b)  => println("${bytes.len(b)}")              // 16
+//         Err(_) => println("bad tag")
+// ```
+pub fn skippable_frame(tag: Int, content: Bytes) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4write.skippable_frame")

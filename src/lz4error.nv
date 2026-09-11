@@ -1,0 +1,204 @@
+// lz4error.nv — every way an LZ4 block or frame can refuse to be
+// decoded, and where in it that happened.
+//
+// ONE POSITION, NOT THREE.  A Zstandard file needs a frame index, a
+// block index and a byte offset to say where a fault was; an LZ4 fault
+// needs the byte, because a block is a flat run of sequences with no
+// sub-structure worth numbering.  So this is an enum whose variants
+// carry their own offset, which is flate-nv's shape, and
+// `offset_of` reads it back.
+//
+// EVERY VARIANT IS PREFIXED.  An enum variant is constructed by NAME
+// across a whole assembly and not by the type the expression needs, so
+// `Truncated` or `ChecksumMismatch` would be claimed by whichever
+// package declared it first and would break the first program that used
+// two of them.
+//
+// THE OFFSET IS IN THE COMPRESSED STREAM, ALWAYS.  Counted from the
+// first byte of the first `feed`, across every chunk, because a caller
+// feeding 64 KiB at a time does not know where a chunk started in the
+// file either.  `-1` for the three faults with no byte to blame: a
+// parameter the caller chose, a buffer the caller sized, and a
+// transport that gave up before a byte arrived.
+
+// Why an LZ4 block or frame could not be decoded.
+//
+// The order is the order a decoder meets them: the frame magic, the
+// descriptor, the block size field, the sequences inside a block, the
+// checksums, the end mark.
+//
+// ```novo
+// use lz4error
+//
+// fn main() [io]
+//     println("${lz4error.offset_of(Lz4ZeroOffset(64))}")   // 64
+// ```
+pub enum Lz4Fault
+    // The first four bytes were none of the three magics the format
+    // defines — the frame magic `0x184D2204`, a skippable frame's
+    // `0x184D2A5?`, or the legacy `0x184C2102`.  The fault for "these
+    // bytes are not LZ4 at all", which is what a caller sniffing an
+    // unknown file is asking.
+    Lz4BadMagic(offset: Int)
+    // The frame descriptor's FLG byte declared a version other than 1.
+    // The specification reserves the two high bits for it and says a
+    // decoder must refuse a version it does not know rather than guess
+    // what a future one meant.
+    Lz4BadVersion(offset: Int, version: Int)
+    // A reserved bit in FLG or BD was set.  Both bytes have them and
+    // both must be zero; a decoder that ignored them would decode a
+    // frame a later version of the format gives a different meaning.
+    Lz4ReservedBitSet(offset: Int)
+    // The frame descriptor's one-byte checksum did not match.  Carries
+    // both values, because a header checksum that is off by one is a
+    // truncated read and one that is unrelated is a wrong file.
+    Lz4BadHeaderChecksum(offset: Int, found: Int, computed: Int)
+    // BD's block-size code was outside `4 ..= 7`.  Codes 0 to 3 are
+    // reserved, and a decoder that accepted one would size a buffer
+    // from a number the format does not define.
+    Lz4BadBlockMaxSize(offset: Int, code: Int)
+    // A block whose size field exceeded the maximum the frame
+    // descriptor declared.  Carries both: a block one byte over is a
+    // misread field and one far over is corruption.
+    Lz4BlockTooLarge(offset: Int, size: Int, allowed: Int)
+    // A sequence whose match offset was zero.  The format forbids it,
+    // and a decoder that allowed it would copy from where it is
+    // writing.
+    Lz4ZeroOffset(offset: Int)
+    // A match that reaches further back than the output produced so
+    // far, or than the dictionary prefix supplied.  `distance` is what
+    // the sequence asked for and `available` how far back the decoder
+    // can reach — the pair is the whole diagnosis, because a distance
+    // of 300 into 200 bytes of output is a truncated prefix and the
+    // same distance into 40 KiB is corruption.
+    Lz4OffsetTooLarge(offset: Int, distance: Int, available: Int)
+    // A block that would produce more bytes than the caller's buffer
+    // holds.  **This is the refusal that makes the decoder safe**: an
+    // LZ4 block does not carry its own output size, so a decoder
+    // without this check is one a malformed block can make write past
+    // the end of a buffer.  Carries the capacity, which is the number
+    // the caller chose.
+    Lz4OutputFull(offset: Int, capacity: Int)
+    // A block that ends in a way the format forbids — a match in the
+    // last twelve bytes, or fewer than five literals at the end.  The
+    // end-of-block restrictions exist so that a decoder's inner loop
+    // may copy in wide, overlapping steps; a block that breaks them is
+    // one such a decoder would read past the end of.
+    Lz4BadBlockEnd(offset: Int)
+    // A block's four-byte XXH32 did not match the bytes as they were
+    // stored.  Carries both values.
+    Lz4BadBlockChecksum(offset: Int, found: Int, computed: Int)
+    // The frame's four-byte XXH32 over the DECOMPRESSED content did not
+    // match.  A different check from the block one and a different
+    // failure: the blocks were intact and what they produced was not
+    // what was compressed.
+    Lz4BadContentChecksum(offset: Int, found: Int, computed: Int)
+    // The frame declared a content size it did not produce.
+    Lz4ContentSizeMismatch(offset: Int, declared: Int, produced: Int)
+    // A frame that named a dictionary identifier the caller did not
+    // supply, raised where the dictionary is first needed rather than
+    // where the identifier was read.
+    Lz4DictionaryMissing(offset: Int, id: Int)
+    // The stream ended in the middle of something: a header, a block
+    // size field, a sequence, a checksum, the end mark.  What
+    // `lz4read.finish` answers for input that simply stopped, and
+    // distinct from every corruption fault because more bytes would
+    // fix it.
+    Lz4TruncatedStream(offset: Int)
+    // Bytes after the end of the last frame, with `lz4read.with_strict`
+    // in force.  Off by default: concatenated frames are legal.
+    Lz4TrailingBytes(offset: Int)
+    // A legacy frame (`0x184C2102`).  Recognised by `lz4frame.frame_kind`
+    // as `Lz4LegacyFrame` so that a caller is told what it has rather
+    // than "not LZ4", and refused here because the legacy format has no
+    // descriptor, no checksums and a fixed 8 MiB block, and supporting
+    // it would mean a second decoder for files nothing has written in a
+    // decade.
+    //
+    // Spelled differently from the frame kind on purpose: a variant is
+    // constructed by NAME, so two variants spelled the same — even in
+    // one package — are ambiguous at every call site.
+    Lz4LegacyUnsupported(offset: Int)
+    // The caller's own stream failed underneath `lz4read.read_all`.
+    // The layer seam, and it is not called `SourceFailed`: the name is
+    // already spoken for on this registry and a second one would break
+    // the first program that used both packages.
+    Lz4SourceFailed(cause: IoError)
+    // A parameter the caller chose was outside its range — a hash table
+    // log outside `10 ..= 20`, a capacity below zero, a skippable tag
+    // outside `0 ..= 15`.  The one kind with no position at all.
+    Lz4BadParameter(value: Int)
+
+// Where in the compressed stream the fault was found.
+//
+// `-1` for the three that are not about a place: a parameter the caller
+// chose, and a transport failure where the stream never got as far as a
+// byte to blame.
+//
+// ```novo
+// use lz4error
+//
+// fn main() [io]
+//     println("${lz4error.offset_of(Lz4BadParameter(21))}")     // -1
+// ```
+pub fn offset_of(f: Lz4Fault) -> Int
+    todo("lz4-nv.lz4error.offset_of")
+
+// The fault's stable name, for a message or a log line.
+//
+// Hyphenated lowercase — `zero-offset`, `output-full`,
+// `bad-block-checksum` — so that a caller can put it in a structured
+// log field and grep for it later without parsing a sentence.
+//
+// ```novo
+// use lz4error
+//
+// fn main() [io]
+//     println("${lz4error.fault_name(Lz4ZeroOffset(0))}")       // zero-offset
+// ```
+pub fn fault_name(f: Lz4Fault) -> Str
+    todo("lz4-nv.lz4error.fault_name")
+
+// The standard `Error` implementation, so an LZ4 fault can be reported
+// by anything that reports errors.
+impl Error for Lz4Fault
+    // Answer the one-line report: the reason and, where there is one,
+    // the offset, in the shape `at byte 4096: <reason>`.  The offset is
+    // in the text rather than left for the caller to add, because a
+    // compressed block has no other landmark a person can navigate to.
+    fn message(self) -> Str
+        todo("lz4-nv.lz4error.Lz4Fault.message")
+
+// Whether more bytes could turn this fault into a success.
+//
+// Exactly two say yes — `Lz4TruncatedStream`, where the frame has not
+// arrived, and `Lz4SourceFailed`, where the transport may recover.
+// Everything else says no.  That is the whole question a caller
+// deciding whether to RETRY is asking, and one that wants the finer
+// distinction matches the variant.
+//
+// ```novo
+// use lz4error
+//
+// fn main() [io]
+//     println("${lz4error.is_incomplete(Lz4TruncatedStream(9))}")   // true
+// ```
+pub fn is_incomplete(f: Lz4Fault) -> Bool
+    todo("lz4-nv.lz4error.is_incomplete")
+
+// Whether this fault means the bytes are damaged, as opposed to
+// missing, unsupported or asked for wrongly.
+//
+// `Lz4OutputFull` answers **false**, and that is the interesting one: a
+// buffer too small for a block is the caller's sizing meeting a
+// perfectly good block, and a caller that read it as corruption would
+// throw away data it could have had by asking for more room.
+//
+// ```novo
+// use lz4error
+//
+// fn main() [io]
+//     println("${lz4error.is_corrupt(Lz4OutputFull(0, 1024))}")     // false
+// ```
+pub fn is_corrupt(f: Lz4Fault) -> Bool
+    todo("lz4-nv.lz4error.is_corrupt")

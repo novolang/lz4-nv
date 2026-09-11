@@ -1,0 +1,426 @@
+// lz4frame.nv — the frame format: the three magics, the descriptor and
+// its two flag bytes, the block size field, the end mark.
+//
+// A BLOCK IS NOT A FILE.  The block format is a compression algorithm
+// and nothing else: no magic, no length, no checksum, no way to know
+// where it ends or how big its output will be.  The frame format is the
+// container that makes a block into something a person can put on a
+// disk and hand to somebody — and a caller confusing the two is the
+// most common way to be unable to read a `.lz4`, because a bare block
+// fed to a frame reader is `Lz4BadMagic` and a frame fed to
+// `lz4block.decompress` decodes the magic as a token.
+//
+// THE DESCRIPTOR IS TWO FLAG BYTES AND THREE OPTIONAL FIELDS.  FLG says
+// the version and which options are on; BD says how big a block may
+// get; then an optional eight-byte content size, an optional four-byte
+// dictionary identifier, and one byte of header checksum.  Seven bytes
+// at the smallest and nineteen at the largest, and `header_length`
+// reads which from FLG and BD alone — which is what a feed-and-drain
+// reader needs before it knows how many bytes to wait for.
+//
+// BLOCK INDEPENDENCE IS THE FLAG THAT COSTS SOMETHING.  With it clear,
+// each block may match into the 64 KiB before it, which compresses
+// better and means a reader must decode every block in order and cannot
+// start in the middle.  With it set, each block stands alone, which
+// costs a few percent and buys random access and parallel decoding.
+// The format makes it a bit; this package makes it a field and says
+// what it costs.
+//
+// EVERY NUMBER HERE IS LITTLE-ENDIAN, which is why `0x184D2204` appears
+// on disk as `04 22 4D 18`.
+
+// Which of the three kinds a magic number begins.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.kind_name(Lz4StandardFrame)}")    // lz4
+// ```
+pub enum Lz4FrameKind
+    // Magic `0x184D2204`: a descriptor, blocks, an end mark and
+    // optional checksums.  What `lz4` writes and what `.lz4` means.
+    Lz4StandardFrame
+    // Magic `0x184D2A50` through `0x184D2A5F`: four bytes of magic, a
+    // four-byte little-endian size, and that many bytes a reader must
+    // ignore.  The low nibble is free for an application to use as a
+    // tag.
+    Lz4SkippableFrame
+    // Magic `0x184C2102`: the legacy format, which has no descriptor,
+    // no checksums and a fixed 8 MiB block.  Recognised so that a
+    // caller is told what it has rather than "not LZ4", and refused by
+    // the reader with `Lz4LegacyUnsupported` — a second decoder for
+    // files nothing has written in a decade is not worth its weight.
+    Lz4LegacyFrame
+
+// The kind's name, for a message.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.kind_name(Lz4LegacyFrame)}")      // legacy
+// ```
+pub fn kind_name(k: Lz4FrameKind) -> Str
+    todo("lz4-nv.lz4frame.kind_name")
+
+// The LZ4 frame magic, `0x184D2204`.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.magic()}")                        // 407708164
+// ```
+pub fn magic() -> Int
+    todo("lz4-nv.lz4frame.magic")
+
+// The base of the sixteen skippable magics, `0x184D2A50`.
+//
+// A skippable frame's magic is this value with a four-bit tag in its
+// low nibble, so the test is a mask rather than an equality — which is
+// the mistake a reader writing one by hand makes first.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.skippable_magic_base()}")         // 407710288
+// ```
+pub fn skippable_magic_base() -> Int
+    todo("lz4-nv.lz4frame.skippable_magic_base")
+
+// The legacy frame magic, `0x184C2102`.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.legacy_magic()}")                 // 407642370
+// ```
+pub fn legacy_magic() -> Int
+    todo("lz4-nv.lz4frame.legacy_magic")
+
+// The frame version this package speaks: 1.
+//
+// FLG's two high bits, and a frame that declares anything else is
+// `Lz4BadVersion` rather than a guess at what a later format meant.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.version()}")                      // 1
+// ```
+pub fn version() -> Int
+    todo("lz4-nv.lz4frame.version")
+
+// Which kind a magic number begins, or `None` for none of them.
+//
+// The sniff a caller makes on four bytes it has not decided about yet.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4frame.frame_kind(407708164)
+//         Some(_) => println("a frame")                     // this one
+//         None    => println("not LZ4")
+// ```
+pub fn frame_kind(magic_le: Int) -> ?Lz4FrameKind
+    todo("lz4-nv.lz4frame.frame_kind")
+
+// The four-bit tag in a skippable frame's magic, `0 ..= 15`.
+//
+// The format assigns it no meaning: it is where an application puts its
+// own frame type.  Answers `-1` for a magic that is not a skippable
+// one.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.skippable_tag(407710302)}")       // 14
+// ```
+pub fn skippable_tag(magic_le: Int) -> Int
+    todo("lz4-nv.lz4frame.skippable_tag")
+
+// How big a block may get, as BD's three-bit code names it.
+//
+// Four sizes and nothing between them, because the number is a buffer a
+// reader has to find before it has read a block.  Codes 0 to 3 are
+// reserved and `Lz4BadBlockMaxSize` refuses them.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.max_size_bytes(Lz4Max64K)}")      // 65536
+// ```
+pub enum Lz4BlockMaxSize
+    // Code 4: 64 KiB.  The default, and the size at which a block's
+    // matches can reach the whole of the block before it.
+    Lz4Max64K
+    // Code 5: 256 KiB.
+    Lz4Max256K
+    // Code 6: 1 MiB.
+    Lz4Max1M
+    // Code 7: 4 MiB.  Better ratio, and a reader must find four
+    // megabytes of buffer before it can start.
+    Lz4Max4M
+
+// The size in bytes a maximum-size value names.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.max_size_bytes(Lz4Max4M)}")       // 4194304
+// ```
+pub fn max_size_bytes(m: Lz4BlockMaxSize) -> Int
+    todo("lz4-nv.lz4frame.max_size_bytes")
+
+// The three-bit code BD stores for a maximum size: 4, 5, 6 or 7.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.max_size_code(Lz4Max64K)}")       // 4
+// ```
+pub fn max_size_code(m: Lz4BlockMaxSize) -> Int
+    todo("lz4-nv.lz4frame.max_size_code")
+
+// The maximum size a code names, or `None` for a reserved one.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     match lz4frame.max_size_of(3)
+//         Some(_) => println("a size")
+//         None    => println("reserved")                    // this one
+// ```
+pub fn max_size_of(code: Int) -> ?Lz4BlockMaxSize
+    todo("lz4-nv.lz4frame.max_size_of")
+
+// A parsed frame descriptor.
+//
+// Every field is a decoded value rather than the bits that carried it,
+// because the bit layout is the format's business and the meanings are
+// the caller's.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.default_header().block_independent}")     // true
+// ```
+pub struct Lz4FrameHeader
+    // The largest block this frame may contain.
+    block_max: Lz4BlockMaxSize
+    // Whether each block stands alone.  Clear means a block may match
+    // into the 64 KiB before it, which compresses better and makes the
+    // frame undecodable from the middle.
+    block_independent: Bool
+    // Whether a four-byte XXH32 follows each block, over the block as
+    // stored.
+    block_checksum: Bool
+    // Whether a four-byte XXH32 follows the end mark, over the whole
+    // decompressed content.
+    content_checksum: Bool
+    // The decompressed size the descriptor declares, or `-1` for none.
+    // Optional in the format, and binding when it is there.
+    content_size: Int
+    // The dictionary this frame was compressed against, or 0 for none.
+    dictionary_id: Int
+    // How many bytes this header occupied, magic included: `7 ..= 19`.
+    header_bytes: Int
+
+// The descriptor `lz4 -1` writes: 64 KiB blocks, independent, content
+// checksum on, no block checksum, no declared size, no dictionary.
+//
+// Not the format's default — the format has none — but the reference
+// tool's, which is what a reader comparing this package's output
+// against a `.lz4` on disk is comparing against.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.default_header().content_checksum}")      // true
+// ```
+pub fn default_header() -> Lz4FrameHeader
+    todo("lz4-nv.lz4frame.default_header")
+
+// How many bytes the header occupies, from its two flag bytes alone.
+//
+// **The function a streaming reader cannot do without.**  The
+// descriptor is between three and fifteen bytes after the magic and
+// FLG says which, so a reader holding only the first six bytes of a
+// frame asks this how many more to wait for.  Counted from the first
+// byte of the magic, so the answer is `7 ..= 19`.
+//
+// Answers `-1` for an FLG whose version is not 1 or whose reserved bit
+// is set, which are the two things that can be wrong about it on its
+// own.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.header_length(96)}")              // 7
+// ```
+pub fn header_length(flg: Int) -> Int
+    todo("lz4-nv.lz4frame.header_length")
+
+// Parse a frame descriptor out of bytes that contain a whole one.
+//
+// `src` is the caller's buffer and `at` the offset of the magic in it.
+// Checks the header checksum, which is the point of having one:
+// `Lz4BadHeaderChecksum` carrying both values, before anything is sized
+// from a field that may be wrong.
+//
+// `Lz4BadMagic`, `Lz4BadVersion`, `Lz4ReservedBitSet`,
+// `Lz4BadBlockMaxSize` and `Lz4TruncatedStream` are the other refusals,
+// each by name.
+//
+// ```novo
+// use lz4frame
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4frame.parse_header(bytes.zeros(16), 0)
+//         Ok(_)  => println("a header")
+//         Err(_) => println("not LZ4")                      // this one
+// ```
+pub fn parse_header(src: Bytes, at: Int) -> Result<Lz4FrameHeader, Lz4Fault>
+    todo("lz4-nv.lz4frame.parse_header")
+
+// The FLG byte a header would be written with.
+//
+// The encoder's side of the parse, and public because a caller writing
+// a frame by hand — a test, a tool assembling one from parts — needs
+// the same arithmetic the reader uses rather than its own copy.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.flg_of(lz4frame.default_header())}")      // 100
+// ```
+pub fn flg_of(h: Lz4FrameHeader) -> Int
+    todo("lz4-nv.lz4frame.flg_of")
+
+// The BD byte a header would be written with.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.bd_of(lz4frame.default_header())}")       // 64
+// ```
+pub fn bd_of(h: Lz4FrameHeader) -> Int
+    todo("lz4-nv.lz4frame.bd_of")
+
+// A block's four-byte size field, decoded.
+//
+// The top bit is not part of the size: it says the block is STORED, and
+// a reader that masked it into the length would ask for two gigabytes.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     let b = lz4frame.block_size_of(2147483748)
+//     println("${b.uncompressed}")                          // true
+// ```
+pub struct Lz4BlockSize
+    // How many bytes the block occupies on the wire.
+    size: Int
+    // Whether those bytes ARE the data, uncompressed.  Bit 31 of the
+    // field.
+    uncompressed: Bool
+
+// Decode a block's four-byte size field.
+//
+// A field of zero is the END MARK rather than an empty block, which is
+// why `is_end_mark` exists: a reader that treated it as a block of no
+// bytes would loop.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.block_size_of(100).size}")        // 100
+// ```
+pub fn block_size_of(field: Int) -> Lz4BlockSize
+    todo("lz4-nv.lz4frame.block_size_of")
+
+// The four-byte size field a block would be written with.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.block_size_field(100, true)}")    // 2147483748
+// ```
+pub fn block_size_field(size: Int, uncompressed: Bool) -> Int
+    todo("lz4-nv.lz4frame.block_size_field")
+
+// Whether a block size field is the end mark: four zero bytes.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.is_end_mark(0)}")                 // true
+// ```
+pub fn is_end_mark(field: Int) -> Bool
+    todo("lz4-nv.lz4frame.is_end_mark")
+
+// The bytes a block checksum occupies when the descriptor asked for
+// one: 4.
+//
+// Over the block AS STORED — compressed if it is compressed — which is
+// the distinction that makes it a different check from the content
+// checksum and a different fault when it fails.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.block_checksum_bytes()}")         // 4
+// ```
+pub fn block_checksum_bytes() -> Int
+    todo("lz4-nv.lz4frame.block_checksum_bytes")
+
+// The bytes a content checksum occupies when the descriptor asked for
+// one: 4.
+//
+// Over the whole DECOMPRESSED content, after the end mark.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.content_checksum_bytes()}")       // 4
+// ```
+pub fn content_checksum_bytes() -> Int
+    todo("lz4-nv.lz4frame.content_checksum_bytes")
+
+// The length of a skippable frame, magic and size field included.
+//
+// `size_field` is the four-byte little-endian number that follows the
+// magic, and the answer is it plus eight.  A reader that has those
+// eight bytes can advance past the whole frame without reading any of
+// its content.
+//
+// ```novo
+// use lz4frame
+//
+// fn main() [io]
+//     println("${lz4frame.skippable_length(24)}")           // 32
+// ```
+pub fn skippable_length(size_field: Int) -> Int
+    todo("lz4-nv.lz4frame.skippable_length")

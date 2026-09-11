@@ -1,0 +1,506 @@
+// lz4core.nv — the block decoder a device runs: `Int` and `u8`, a
+// `@value` state, and an output the caller owns.
+//
+// WHY THERE IS A SECOND MODULE.  `lz4block` speaks `Bytes`, and `Bytes`
+// does not link at the embedded tier: the embedded runtime defines no
+// `novo_bytes_*` symbol, so a device that called one would fail at the
+// linker rather than at the type checker.  One host-only function
+// anywhere in a compilation unit is an undefined symbol on a device
+// whether or not the firmware calls it, so the half a device uses is
+// its own module and takes and returns integers.
+//
+// THE CONSUMER IS A BOOTLOADER.  A device that updates itself over the
+// air receives a compressed image, and the part of it that decompresses
+// runs before the application does: no heap, a few kilobytes of stack,
+// and an output buffer that is the flash page it is about to write.
+// LZ4 is the format for that job — its decoder is a token byte, two
+// counters and a copy — and this module is that decoder with the loop
+// left to the caller.
+//
+// **THE DECODER CANNOT OVERRUN THE CALLER'S BUFFER.**  An LZ4 block
+// does not carry its output size, so a decoder that trusted the block
+// would be one a malformed block could make write past the end of a
+// buffer.  `step` therefore takes `room` — how many output bytes the
+// caller still has — and refuses with a fault code rather than asking
+// for a copy that would not fit.  That is the whole safety property of
+// this module and it is why `room` is a parameter of every step rather
+// than something the caller checks afterwards.
+//
+// ONE BYTE IN, ONE ACTION OUT.  `step` takes the next compressed byte
+// and answers what to do: nothing, append this literal, or copy this
+// many bytes from this far back.  A caller's loop is then eight lines
+// and holds no buffer of its own:
+//
+//     var d = lz4core.start()
+//     for i in 0..len
+//         let s = lz4core.step(d, image[i] as Int, capacity - produced)
+//         d = s.dec
+//         if s.action == lz4core.action_literal()
+//             out[produced] = s.literal as u8
+//             produced = produced + 1
+//         else if s.action == lz4core.action_copy()
+//             // copy s.length bytes from produced - s.offset, forwards
+//
+// A COPY MAY OVERLAP ITS OWN SOURCE, and that is not a bug to guard
+// against — it is how LZ4 encodes a run.  An offset of 1 with a length
+// of 100 is one byte repeated a hundred times, so the copy has to be
+// byte by byte FORWARDS rather than a block move.  A caller that used a
+// wide move would produce different output for exactly the inputs the
+// encoder likes best.
+//
+// NO `Result` ANYWHERE HERE.  A `@value` struct cannot be a `Result`
+// payload, and a decoder that allocated to report a refusal would
+// allocate once per byte of a compressed image on a device that has
+// nowhere to allocate.  So the fault is a CODE in the state, `fault_of`
+// reads it, and `lz4block` is where a host caller gets an `Lz4Fault`
+// with an offset in it.
+
+// A block decoder between bytes.
+//
+// A `@value` struct, so it lives in the caller's stack frame with no
+// header, no reference count and no allocation: a bootloader that owns
+// one owns seventy-two bytes of its own frame and nothing else.
+//
+// Opaque in practice — the fields are here so the state is reviewable
+// rather than because a caller should read them — and carried by value:
+// `step` answers the next one.  A decoder that has faulted stays
+// faulted and every later `step` does nothing.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.produced_by(lz4core.start())}")    // 0
+// ```
+pub @value
+struct Lz4Dec
+    // Which part of a sequence the decoder is in: the token, a literal
+    // length continuation, the literals themselves, the two offset
+    // bytes, a match length continuation, or done.  An `Int` rather
+    // than an enum because a fieldless enum is still a tagged value and
+    // this struct has to stay flat.
+    phase: Int
+    // The token byte of the sequence being read.
+    token: Int
+    // How many literal bytes are still to be emitted.
+    literals: Int
+    // How many match bytes are still to be copied.
+    matched: Int
+    // The match distance, `1 ..= 65535`.
+    offset: Int
+    // The partial length being accumulated across 255-continuation
+    // bytes.
+    pending: Int
+    // Compressed bytes consumed so far.
+    consumed: Int
+    // Output bytes produced so far — the number a match's distance is
+    // measured against.
+    produced: Int
+    // How far back a match may reach beyond `produced`, from a
+    // dictionary prefix the caller placed in front of the output.
+    prefix: Int
+    // 0 while the decoder is fine; otherwise the code of the fault it
+    // stopped on.  `fault_of` reads it and `fault_name` names it.
+    fault: Int
+
+// A decoder at the start of a block.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_of(lz4core.start())}")       // 0
+// ```
+pub fn start() -> Lz4Dec
+    todo("lz4-nv.lz4core.start")
+
+// A decoder that may reach back into a prefix the caller placed in
+// front of the output buffer.
+//
+// How a dictionary and how block dependence both work, because they are
+// the same mechanism: LZ4's "linked blocks" mode lets a block match
+// into the 64 KiB before it, and a dictionary is the same bytes
+// supplied from outside.  `prefix` is how many bytes are there; a match
+// may reach `produced + prefix` back rather than `produced`.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.reach_of(lz4core.start_after(65536))}")    // 65536
+// ```
+pub fn start_after(prefix: Int) -> Lz4Dec
+    todo("lz4-nv.lz4core.start_after")
+
+// What one step answered: the decoder after it, and what to do.
+//
+// A `@value` struct holding another, so a step costs no allocation
+// either.  `action` is one of the three codes below; `literal`,
+// `offset` and `length` are meaningful only for the action that names
+// them, and are 0 otherwise.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     let s = lz4core.step(lz4core.start(), 0, 4096)
+//     println("${s.action}")                                // 0
+// ```
+pub @value
+struct Lz4Step
+    // The decoder to hand the next byte to.
+    dec: Lz4Dec
+    // `action_none`, `action_literal` or `action_copy`.
+    action: Int
+    // The byte to append, for `action_literal`.
+    literal: Int
+    // How far back to copy from, for `action_copy`.
+    offset: Int
+    // How many bytes to copy, for `action_copy`.
+    length: Int
+
+// Feed one compressed byte; get back what to do with it.
+//
+// `room` is how many output bytes the caller's buffer still has.  A
+// step that would produce more than that does not: the decoder faults
+// with `fault_output_full` and answers `action_none`, so a caller that
+// passes the truth cannot be made to write past the end of its buffer
+// by any input at all.
+//
+// A byte fed to a faulted decoder is consumed and does nothing, which
+// is what lets a caller run its loop to the end and check once.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     // Token 0x10: one literal, no match.
+//     let s = lz4core.step(lz4core.start(), 16, 4096)
+//     println("${s.action == lz4core.action_none()}")       // true
+// ```
+pub fn step(d: Lz4Dec, byte: Int, room: Int) -> Lz4Step
+    todo("lz4-nv.lz4core.step")
+
+// Nothing to do with this byte: it was a header byte, or the decoder
+// has faulted.  The code is 0.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.action_none()}")                   // 0
+// ```
+pub fn action_none() -> Int
+    todo("lz4-nv.lz4core.action_none")
+
+// Append `literal` to the output.  The code is 1.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.action_literal()}")                // 1
+// ```
+pub fn action_literal() -> Int
+    todo("lz4-nv.lz4core.action_literal")
+
+// Copy `length` bytes from `offset` back, forwards and byte by byte.
+// The code is 2.
+//
+// Forwards and byte by byte because the copy may overlap its own
+// source — that is how LZ4 encodes a run, and a wide move would produce
+// different output for the inputs the encoder likes best.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.action_copy()}")                   // 2
+// ```
+pub fn action_copy() -> Int
+    todo("lz4-nv.lz4core.action_copy")
+
+// Close the block: 0 if it ended cleanly, otherwise a fault code.
+//
+// A block that stopped mid-sequence is `fault_truncated`; one whose
+// last sequence broke the end-of-block restrictions is
+// `fault_bad_block_end`.  Those restrictions — at least five literals
+// at the end, and no match starting within the last twelve bytes —
+// exist so that a decoder's inner loop may copy in wide overlapping
+// steps, and a block that breaks them is one such a decoder would read
+// past the end of.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.finish(lz4core.start())}")         // 0
+// ```
+pub fn finish(d: Lz4Dec) -> Int
+    todo("lz4-nv.lz4core.finish")
+
+// The fault code the decoder stopped on, or 0.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_of(lz4core.start())}")       // 0
+// ```
+pub fn fault_of(d: Lz4Dec) -> Int
+    todo("lz4-nv.lz4core.fault_of")
+
+// Output bytes produced so far.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.produced_by(lz4core.start())}")    // 0
+// ```
+pub fn produced_by(d: Lz4Dec) -> Int
+    todo("lz4-nv.lz4core.produced_by")
+
+// Compressed bytes consumed so far.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.consumed_by(lz4core.start())}")    // 0
+// ```
+pub fn consumed_by(d: Lz4Dec) -> Int
+    todo("lz4-nv.lz4core.consumed_by")
+
+// How far back a match may legally reach right now: the output produced
+// plus the prefix.
+//
+// The number `Lz4OffsetTooLarge` reports as `available`.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.reach_of(lz4core.start())}")       // 0
+// ```
+pub fn reach_of(d: Lz4Dec) -> Int
+    todo("lz4-nv.lz4core.reach_of")
+
+// The fault code for a block that stopped mid-sequence: 1.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_truncated()}")               // 1
+// ```
+pub fn fault_truncated() -> Int
+    todo("lz4-nv.lz4core.fault_truncated")
+
+// The fault code for a match offset of zero, which the format
+// forbids: 2.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_zero_offset()}")             // 2
+// ```
+pub fn fault_zero_offset() -> Int
+    todo("lz4-nv.lz4core.fault_zero_offset")
+
+// The fault code for a match that reaches past what the decoder
+// holds: 3.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_offset_too_large()}")        // 3
+// ```
+pub fn fault_offset_too_large() -> Int
+    todo("lz4-nv.lz4core.fault_offset_too_large")
+
+// The fault code for a step the caller had no room for: 4.
+//
+// **The one that makes this decoder safe on a device.**
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_output_full()}")             // 4
+// ```
+pub fn fault_output_full() -> Int
+    todo("lz4-nv.lz4core.fault_output_full")
+
+// The fault code for a block that broke the end-of-block
+// restrictions: 5.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.fault_bad_block_end()}")           // 5
+// ```
+pub fn fault_bad_block_end() -> Int
+    todo("lz4-nv.lz4core.fault_bad_block_end")
+
+// The shortest match the format allows: 4 bytes.
+//
+// Which is why a token's match nibble is the length MINUS four: three
+// bytes cost more to encode than the literals they replace, so length 0
+// in the nibble would be wasted.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.min_match()}")                     // 4
+// ```
+pub fn min_match() -> Int
+    todo("lz4-nv.lz4core.min_match")
+
+// The literals every block must end with: 5 bytes.
+//
+// One of the two end-of-block restrictions, and the reason a block of
+// four bytes is stored uncompressed however repetitive it is.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.last_literals()}")                 // 5
+// ```
+pub fn last_literals() -> Int
+    todo("lz4-nv.lz4core.last_literals")
+
+// How close to the end of a block a match may start: no closer than 12
+// bytes.
+//
+// The other end-of-block restriction.  Together with `last_literals` it
+// is what lets a decoder's inner loop copy eight bytes at a time without
+// checking, which is where LZ4's speed comes from.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.last_match_distance()}")           // 12
+// ```
+pub fn last_match_distance() -> Int
+    todo("lz4-nv.lz4core.last_match_distance")
+
+// The furthest back a match may point: 65,535 bytes.
+//
+// The offset field is two bytes, so this is the whole window the format
+// has, and it is why LZ4's frame descriptor has a "block independence"
+// flag rather than a window size: there is only one window.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.max_offset()}")                    // 65535
+// ```
+pub fn max_offset() -> Int
+    todo("lz4-nv.lz4core.max_offset")
+
+// The literal-length nibble of a token: its high four bits.
+//
+// A value of 15 means "at least 15, read continuation bytes", which
+// `needs_more_literals` answers.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.token_literals(0x3A)}")            // 3
+// ```
+pub fn token_literals(token: Int) -> Int
+    todo("lz4-nv.lz4core.token_literals")
+
+// The match length a token's low nibble names: the nibble plus four.
+//
+// A nibble of 15 means "at least 19, read continuation bytes", which
+// `needs_more_match` answers.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.token_match(0x3A)}")               // 14
+// ```
+pub fn token_match(token: Int) -> Int
+    todo("lz4-nv.lz4core.token_match")
+
+// Whether a token's literal length continues into extra bytes.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.needs_more_literals(0xF0)}")       // true
+// ```
+pub fn needs_more_literals(token: Int) -> Bool
+    todo("lz4-nv.lz4core.needs_more_literals")
+
+// Whether a token's match length continues into extra bytes.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.needs_more_match(0x0F)}")          // true
+// ```
+pub fn needs_more_match(token: Int) -> Bool
+    todo("lz4-nv.lz4core.needs_more_match")
+
+// A token from a literal length and a match length.
+//
+// The encoder's side of the two above.  A length of 15 or more in
+// either half saturates its nibble and the caller then writes the
+// continuation bytes; a match length below `min_match` is not
+// representable and answers -1.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.make_token(3, 14)}")               // 58
+// ```
+pub fn make_token(literals: Int, matched: Int) -> Int
+    todo("lz4-nv.lz4core.make_token")
+
+// How many continuation bytes a length of `n` needs after a saturated
+// nibble.
+//
+// `n / 255 + 1` past the nibble's 15, because each continuation byte
+// carries 255 and a byte below 255 ends the run — which means a length
+// that is an exact multiple of 255 costs an extra zero byte, and a
+// caller sizing a buffer that forgot it is short by one.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.continuation_bytes(270)}")         // 2
+// ```
+pub fn continuation_bytes(n: Int) -> Int
+    todo("lz4-nv.lz4core.continuation_bytes")
+
+// The largest block `n` bytes can compress to: `n + n / 255 + 16`.
+//
+// A real bound rather than an estimate: an encoder that finds no match
+// emits one literal run, which costs a token, a continuation byte per
+// 255, and the bytes themselves.  Input designed to defeat the matcher
+// reaches it and does not exceed it.
+//
+// ```novo
+// use lz4core
+//
+// fn main() [io]
+//     println("${lz4core.compress_bound(1024)}")            // 1044
+// ```
+pub fn compress_bound(n: Int) -> Int
+    todo("lz4-nv.lz4core.compress_bound")

@@ -1,0 +1,438 @@
+// lz4read.nv — the load-bearing interface: an LZ4 frame reader that
+// performs nothing.
+//
+// THE SHAPE, AND WHY IT IS THIS ONE
+//
+// `lz4-nv` is a `core` package, so its budget is no effects at all and
+// it may not read a file, a socket or standard input.  A compressed
+// stream is exactly what a caller wants to stream.  Those two facts are
+// reconciled by a FEED-AND-DRAIN STATE MACHINE: the host holds the
+// stream, hands this package whatever bytes it has, and gets back the
+// content those bytes produced plus a reader to hand the next chunk to.
+// Nothing here reads and nothing here waits.
+//
+//     var r = lz4read.reader()
+//     let (r2, out) = lz4read.feed(r, chunk)      // as many times as you like
+//     let tail = lz4read.finish(r2)!              // once, at end of stream
+//
+// A chunk may split ANYTHING — the descriptor between FLG and BD, a
+// block size field between its second and third byte, a sequence
+// between its token and its offset, the content checksum — and the
+// reader carries whatever it could not finish into the next call.  That
+// is the whole contract, and it is why `feed` returns a NEW reader
+// rather than mutating one: `[mutate]` is a host effect and this
+// package has none.
+//
+// WHY `feed` DOES NOT RETURN A `Result`
+//
+// It returns the output the chunk produced and a reader that may have
+// gone bad, and `error` is what asks.  A corrupt block at byte 40,000
+// does not throw away the 39,999 bytes before it: a caller recovering a
+// damaged archive wants the prefix.  The failure is sticky, because a
+// frame with block dependence carries its window from block to block
+// and a reader that lost one block has lost the history every later
+// block might match into.
+//
+// BYTES A `feed` RETURNED ARE NOT YET KNOWN TO BE CORRECT when the
+// frame has a content checksum, because that checksum is after the end
+// mark.  A block checksum, if the frame has one, IS checked as each
+// block arrives — which is the whole reason to turn one on, and the
+// difference between "this file is damaged" and "block 4,096 of this
+// file is damaged".  Only a successful `finish` says the content as a
+// whole was what was compressed.
+//
+// THE BUFFER IS THE CALLER'S, AND THE FRAME SAYS HOW BIG.  Unlike a
+// bare block, a frame's descriptor declares its maximum block size, so
+// `reader` does not have to guess and does not have to ask: it sizes
+// its working buffer from `Lz4FrameHeader.block_max` when the header
+// arrives.  `with_capacity` is the separate bound on the TOTAL output,
+// for a caller decoding input it did not produce — a frame of a few
+// kilobytes can expand to gigabytes, and a reader with no bound will
+// one day be handed one that does.
+
+// A frame reader between chunks.
+//
+// Opaque in practice — the fields are here so that the state is
+// reviewable rather than because a caller should read them — and
+// carried by value: `feed` returns the next one and the previous one is
+// finished with.  A reader that has failed stays failed; `error` is
+// what says so, and every subsequent `feed` produces nothing.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.total_in(lz4read.reader())}")      // 0
+// ```
+pub struct Lz4Reader
+    // Where the machine is: in a magic number, in a descriptor, in a
+    // block size field, in a block, in a block checksum, in the content
+    // checksum, in a skippable frame's content, or done.  An `Int`
+    // rather than an enum so the whole reader stays cheap to copy.
+    state: Int
+    // The descriptor of the frame being read, or absent between frames.
+    frame: ?Lz4FrameHeader
+    // How many frames have been finished, skippable ones included.
+    frames: Int
+    // The tag and content of the last skippable frame passed over, or
+    // absent.
+    skipped: ?Lz4Skippable
+    // The last 64 KiB produced, which a dependent block matches into.
+    // Empty when the frame declared block independence.
+    window: Bytes
+    // Compressed bytes consumed so far, across every `feed`.  The
+    // origin every fault's offset is measured from.
+    consumed: Int
+    // Content bytes produced so far, across every `feed` and every
+    // frame.
+    produced: Int
+    // The total-output bound from `with_capacity`, or `-1` for
+    // unbounded.
+    capacity: Int
+    // Whether `with_strict` was asked for: refuse trailing bytes.
+    strict: Bool
+    // The dictionary the caller supplied, or empty.
+    dictionary: Bytes
+    // The sticky failure, or absent.
+    failure: ?Lz4Fault
+
+// A skippable frame that was passed over.
+//
+// Kept rather than discarded because the format's only extension point
+// is this frame, and an application that put its index or its
+// provenance there would find a reader that dropped it useless.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.last_skippable(lz4read.reader())
+//         Some(s) => println("${s.tag}")
+//         None    => println("none yet")                    // this one
+// ```
+pub struct Lz4Skippable
+    // The four-bit tag from the magic's low nibble, `0 ..= 15`.
+    tag: Int
+    // The frame's content, as it was on the wire.
+    content: Bytes
+
+// A reader at the start of a stream.
+//
+// No total bound, not strict, no dictionary.  The three `with_`
+// functions below change each of those, and each answers a new reader
+// so that a caller can build one configuration and reuse it.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.error(lz4read.reader())
+//         Some(_) => println("already bad")
+//         None    => println("ready")                       // this one
+// ```
+pub fn reader() -> Lz4Reader
+    todo("lz4-nv.lz4read.reader")
+
+// Cap how much content this reader will produce, in total.
+//
+// An LZ4 frame of a few kilobytes can expand to gigabytes, and a reader
+// with no bound will eventually be handed one that does.  Past the cap
+// the reader fails with `Lz4OutputFull` carrying the bound, and the
+// bytes produced up to it are still the bytes the earlier `feed` calls
+// returned.
+//
+// A negative bound means unbounded, which is the default, and is right
+// for a caller decompressing something it wrote itself.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     let r = lz4read.with_capacity(lz4read.reader(), 1048576)
+//     println("${lz4read.capacity_of(r)}")                  // 1048576
+// ```
+pub fn with_capacity(r: Lz4Reader, cap: Int) -> Lz4Reader
+    todo("lz4-nv.lz4read.with_capacity")
+
+// The total-output bound in force, or `-1` for unbounded.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.capacity_of(lz4read.reader())}")   // -1
+// ```
+pub fn capacity_of(r: Lz4Reader) -> Int
+    todo("lz4-nv.lz4read.capacity_of")
+
+// Refuse bytes after the end of the last frame.
+//
+// Off by default, and that default is the interesting decision:
+// concatenated frames are legal and common, and a reader that refused a
+// second one would refuse ordinary input.  A caller decoding one frame
+// from one buffer and wanting to know it consumed all of it turns this
+// on and gets `Lz4TrailingBytes` with the offset of the first extra
+// byte.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.total_in(lz4read.with_strict(lz4read.reader()))}")
+//     // 0
+// ```
+pub fn with_strict(r: Lz4Reader) -> Lz4Reader
+    todo("lz4-nv.lz4read.with_strict")
+
+// Supply the dictionary a frame may name.
+//
+// The reader does not fetch one — it has no `[fs]` to fetch with — so a
+// caller that knows which dictionary a stream needs hands it over
+// before the first `feed`.  The bytes become the window's prefix, which
+// is the same mechanism block dependence uses: a dictionary is simply
+// the 64 KiB "before" the frame.
+//
+// A dictionary longer than 64 KiB keeps its last 64 KiB, because that
+// is the furthest a two-byte offset can reach.
+//
+// ```novo
+// use lz4read
+// use std.bytes
+//
+// fn main() [io]
+//     let r = lz4read.with_dictionary(lz4read.reader(), bytes.zeros(64))
+//     println("${lz4read.total_out(r)}")                    // 0
+// ```
+pub fn with_dictionary(r: Lz4Reader, dict: Bytes) -> Lz4Reader
+    todo("lz4-nv.lz4read.with_dictionary")
+
+// Feed the next chunk; get back the reader to feed the chunk after it,
+// and every content byte those bytes produced.
+//
+// An empty chunk is legal and produces nothing — it is NOT an
+// end-of-stream signal, because a caller reading a socket gets empty
+// reads for reasons that are not the end.  `finish` is the
+// end-of-stream signal.
+//
+// A chunk that completes nothing produces an empty result and a reader
+// carrying the partial state; a chunk that spans four blocks produces
+// all four blocks' output at once.  There is no relationship between
+// input length and output length.
+//
+// A failure does not discard the output already produced from this
+// chunk: it is returned, the reader is left failed, and `error` says
+// why and where.
+//
+// ```novo
+// use lz4read
+// use std.bytes
+//
+// fn main() [io]
+//     let (_, out) = lz4read.feed(lz4read.reader(), bytes.zeros(0))
+//     println("${bytes.len(out)}")                          // 0
+// ```
+pub fn feed(r: Lz4Reader, chunk: Bytes) -> (Lz4Reader, Bytes)
+    todo("lz4-nv.lz4read.feed")
+
+// End of stream: whatever the last frame released, and the verdict.
+//
+// Where the content checksum is compared and where a declared content
+// size is checked against what the frame produced —
+// `Lz4BadContentChecksum` and `Lz4ContentSizeMismatch`.  `Err` also for
+// a failure a `feed` recorded earlier, and for the one only the end can
+// find: a stream that stopped mid-frame, which is `Lz4TruncatedStream`.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.finish(lz4read.reader())
+//         Ok(_)  => println("complete")                     // this one
+//         Err(_) => println("truncated")
+// ```
+pub fn finish(r: Lz4Reader) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4read.finish")
+
+// The sticky failure this reader is carrying, or `None`.
+//
+// Once set it is never cleared.  A frame with block dependence carries
+// its 64 KiB window from block to block, so a reader that lost one
+// block has lost the history every later block might match into, and
+// one that tried to resynchronise would be inventing content.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.error(lz4read.reader())
+//         Some(_) => println("failed")
+//         None    => println("fine")                        // this one
+// ```
+pub fn error(r: Lz4Reader) -> ?Lz4Fault
+    todo("lz4-nv.lz4read.error")
+
+// Whether the reader is between frames, with nothing half-read.
+//
+// True at the start and after each frame's trailer, which is how a
+// caller reading a concatenated file knows the bytes it has are a whole
+// number of frames.  A failed reader is not done — it is failed, and
+// `error` is the question to ask.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.is_done(lz4read.reader())}")       // true
+// ```
+pub fn is_done(r: Lz4Reader) -> Bool
+    todo("lz4-nv.lz4read.is_done")
+
+// Compressed bytes consumed so far, across every `feed`.
+//
+// The origin every fault's offset is measured from, and what a caller
+// reading a concatenated file uses to find where the next frame starts.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.total_in(lz4read.reader())}")      // 0
+// ```
+pub fn total_in(r: Lz4Reader) -> Int
+    todo("lz4-nv.lz4read.total_in")
+
+// Content bytes produced so far, across every `feed`.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.total_out(lz4read.reader())}")     // 0
+// ```
+pub fn total_out(r: Lz4Reader) -> Int
+    todo("lz4-nv.lz4read.total_out")
+
+// How many frames have been finished, skippable ones included.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     println("${lz4read.frames_done(lz4read.reader())}")   // 0
+// ```
+pub fn frames_done(r: Lz4Reader) -> Int
+    todo("lz4-nv.lz4read.frames_done")
+
+// The descriptor of the frame being read, or `None` between frames.
+//
+// `None` before enough bytes have arrived to complete it.  Worth
+// reading for `block_max`, which is the buffer a caller doing its own
+// block-at-a-time decoding needs, and for `block_independent`, which
+// says whether the frame can be decoded from the middle at all.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.frame_header(lz4read.reader())
+//         Some(_) => println("have it")
+//         None    => println("not yet")                     // this one
+// ```
+pub fn frame_header(r: Lz4Reader) -> ?Lz4FrameHeader
+    todo("lz4-nv.lz4read.frame_header")
+
+// The last skippable frame this reader passed over, or `None`.
+//
+// Replaced by each new one, because keeping every one would make a
+// reader's memory a function of its input.
+//
+// ```novo
+// use lz4read
+//
+// fn main() [io]
+//     match lz4read.last_skippable(lz4read.reader())
+//         Some(s) => println("${s.tag}")
+//         None    => println("none yet")                    // this one
+// ```
+pub fn last_skippable(r: Lz4Reader) -> ?Lz4Skippable
+    todo("lz4-nv.lz4read.last_skippable")
+
+// Decompress a whole buffer of frames, checks and all.
+//
+// `reader` + one `feed` + `finish`, for the caller who has the bytes
+// and wants the bytes.  Unlike the streaming form it returns nothing
+// until the trailer has verified, so its `Ok` means the content is
+// known good — which is what most callers want and why this is the
+// function the README leads with.
+//
+// ```novo
+// use lz4read
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4read.decompress(bytes.zeros(0))
+//         Ok(_)  => println("decoded")                      // this one
+//         Err(_) => println("not an LZ4 frame")
+// ```
+pub fn decompress(data: Bytes) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4read.decompress")
+
+// The content size a buffer's first frame declares, without decoding
+// it.
+//
+// `-1` when the descriptor declares none, which is legal and common: a
+// single-pass encoder writing to a pipe does not know the size when it
+// writes the header.  A caller preallocating has to handle both, which
+// is why this answers a number rather than pretending.
+//
+// `Err` only for bytes that are not a frame at all.
+//
+// ```novo
+// use lz4read
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4read.declared_size(bytes.zeros(16))
+//         Ok(n)  => println("${n}")
+//         Err(_) => println("not a frame")                  // this one
+// ```
+pub fn declared_size(data: Bytes) -> Result<Int, Lz4Fault>
+    todo("lz4-nv.lz4read.declared_size")
+
+// Decompress a whole stream, and be charged exactly what the stream
+// costs.
+//
+// THE SECOND LOAD-BEARING SIGNATURE OF THIS PACKAGE.  `S: Read[e]`
+// binds the effect parameter of the standard library's `Read` trait and
+// the clause is `[e]`, so the row means "whatever the impl behind `S`
+// supplies" — the call site substitutes it, a `File` charges its caller
+// `[io]`, an in-memory buffer charges nothing, and this package remains
+// `core` because it has not named an effect of its own (SPEC § 5.6, and
+// novo-lang's publishing guide under Design).
+//
+// It is the same machine as `feed` and `finish` with the pump written
+// once, here, instead of once per caller.  Use `feed` when the bytes
+// arrive from somewhere this does not fit — a chunked HTTP body, a
+// frame at a time from a socket — and use this otherwise.
+//
+// A stream failure comes back as `Lz4SourceFailed` carrying the host's
+// own `IoError`, so a caller can still tell a timeout from a truncated
+// file.
+//
+// ```novo
+// use lz4read
+//
+// fn read_lz4(path: Str) -> Result<Bytes, Lz4Fault> [io, fs]
+//     match File.open_read(path)
+//         None    => Err(Lz4SourceFailed(IoNotFound))
+//         Some(f) =>
+//             let h: File = f
+//             lz4read.read_all(h)
+//
+// fn main() [io, fs]
+//     match read_lz4("data.lz4")
+//         Ok(b)  => println("${bytes.len(b)} byte(s)")
+//         Err(e) => println(e.message())
+// ```
+pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, Lz4Fault> [e]
+    todo("lz4-nv.lz4read.read_all")

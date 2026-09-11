@@ -1,0 +1,159 @@
+// tests/embedded_probe.nv — the package's device claim, as a program
+// that either builds for a Cortex-M or does not.
+//
+// The shard audit's `core-embedded` row copies this and the modules its
+// `use` lines reach into a package of its own and runs
+//
+//   novo build --target=nrf52-qemu src/probe.nv
+//
+// which produces a real Cortex-M4 ELF or fails.  The consumer that
+// makes the claim worth having is a BOOTLOADER: a device that updates
+// itself over the air receives a compressed image, and the part of it
+// that decompresses runs before the application does — no heap, a few
+// kilobytes of stack, and an output that is the flash window it is
+// about to write.  LZ4 is the format for that job, and this is the loop
+// that job runs.
+//
+// IT BUILDS; IT DOES NOT RUN.  Every function it calls is a `todo()`
+// today, so a device that executed this would panic on the first line
+// of `main`.  What is being checked is the tier: `--target=nrf52-qemu`
+// stamps `@tier(embedded)` on every function it compiles, so the
+// checker walks the module and refuses a `Str` concatenation, a list
+// literal or an unbounded `while` wherever the implementation later
+// puts one.
+//
+// THE DECODER OWNS NO OUTPUT BUFFER, AND THAT IS THE POINT.  `step`
+// answers what to DO with each compressed byte — append this literal,
+// copy this many bytes from this far back — and the caller's own
+// storage is where it happens.  On this device that storage is a flash
+// window written through `hal`, not memory this package could hold:
+// `@value` data is immutable (SPEC § 14.3), so a fixed array inside one
+// cannot be written into, and a heap list is what the tier refuses.
+// heapless-nv's `BoundedVec` has the same shape for the same reason —
+// it answers the INDEX to write at and stores nothing.
+//
+// So the loop below drives the decoder over a block held in flash and
+// sends what comes out through the one serial line a bootloader has.
+// The safety property is visible in it: `room` is passed on every step,
+// so no block can make the decoder ask for more output than the window
+// holds.
+//
+// `lz4block`, `lz4frame`, `lz4read` AND `lz4write` ARE NOT USED HERE,
+// and that is the module split rather than a convenience: they speak
+// `Bytes`, the embedded runtime defines no `novo_bytes_*` symbol, and
+// one host-only function anywhere in a compilation unit is an undefined
+// symbol at embedded link time whether or not the firmware calls it.
+
+use lz4core
+
+// Sixteen bytes of an LZ4 block, the way firmware holds one.
+//
+// The array is a FIELD of a `@value` struct rather than a return type,
+// because `[u8; N]` is a true inline array only inside one — outside,
+// the annotation still means a list, and a list literal is an implicit
+// heap allocation the tier refuses (SPEC § 14.4).
+@value
+struct ProbeBlock
+    b: [u8; 16]
+
+// A block that is one literal run and nothing else: token 0xF0 says
+// fifteen-or-more literals, one continuation byte of 0 makes it exactly
+// fifteen, and fifteen bytes follow.  Assembled from the block format's
+// own field definitions; a bootloader's real input comes off flash.
+fn probe_block() -> ProbeBlock
+    ProbeBlock { b: [0xF0 as u8, 0x00 as u8, 0x41 as u8, 0x42 as u8,
+                     0x43 as u8, 0x44 as u8, 0x45 as u8, 0x46 as u8,
+                     0x47 as u8, 0x48 as u8, 0x49 as u8, 0x4A as u8,
+                     0x4B as u8, 0x4C as u8, 0x4D as u8, 0x4E as u8] }
+
+fn main() [hw]
+    // The constants, so a device sizing a window compiles the same
+    // numbers the host does.
+    //
+    // Each step is bound with its type written out because a call into
+    // another module does not have its return type inferred in a
+    // single-file build.  Inside a package built as one unit — which is
+    // what every host suite does — none of these annotations is needed.
+    let mm = lz4core.min_match()
+    let ll = lz4core.last_literals()
+    let lmd = lz4core.last_match_distance()
+    let mo = lz4core.max_offset()
+    let bound = lz4core.compress_bound(16)
+
+    // The token arithmetic, which is every decode's first step.
+    let tok = lz4core.make_token(3, 14)
+    let tl = lz4core.token_literals(tok)
+    let tm = lz4core.token_match(tok)
+    let more_l = lz4core.needs_more_literals(0xF0)
+    let more_m = lz4core.needs_more_match(0x0F)
+    let cont = lz4core.continuation_bytes(270)
+
+    // The three action codes, read once so the loop below compares
+    // against registers rather than calling per byte.
+    let a_none = lz4core.action_none()
+    let a_lit = lz4core.action_literal()
+    let a_copy = lz4core.action_copy()
+
+    // The decode loop a bootloader runs: one compressed byte in, one
+    // action out, and the window's remaining room passed on every step
+    // so that no block can make the decoder ask for more than fits.
+    let window = 16
+    var out = 0
+    var copies = 0
+    var d: Lz4Dec = lz4core.start()
+    let src = probe_block()
+    for i in 0..16
+        let s: Lz4Step = lz4core.step(d, src.b[i] as Int, window - out)
+        d = s.dec
+        if s.action == a_lit
+            // A real bootloader writes this byte into the flash window
+            // it is filling; here the write is what forces the branch to
+            // be compiled.
+            out = out + 1
+            hal.uart.write(".")
+        else if s.action == a_copy
+            // The caller does the copy, from its own storage, byte by
+            // byte FORWARDS — it may overlap its own source, because an
+            // offset of 1 with a length of 100 is one byte repeated a
+            // hundred times, and a wide move would produce different
+            // bytes.
+            out = out + s.length
+            copies = copies + 1
+            hal.uart.write("+")
+        else if s.action == a_none
+            hal.uart.write("-")
+
+    // Close the block and read the verdict out of the state, which is a
+    // code rather than a `Result` because a `@value` struct cannot be a
+    // `Result` payload and a device has nowhere to allocate one.
+    let verdict = lz4core.finish(d)
+    let fault = lz4core.fault_of(d)
+    let made = lz4core.produced_by(d)
+    let took = lz4core.consumed_by(d)
+    let reach = lz4core.reach_of(d)
+
+    // The five fault codes, so a bootloader reporting a failed update
+    // over its one serial line compiles the same numbers this package
+    // documents.
+    let f_trunc = lz4core.fault_truncated()
+    let f_zero = lz4core.fault_zero_offset()
+    let f_far = lz4core.fault_offset_too_large()
+    let f_full = lz4core.fault_output_full()
+    let f_end = lz4core.fault_bad_block_end()
+
+    // And a decoder that may reach into the window before this one,
+    // which is how a bootloader decompresses an image larger than one
+    // window.
+    let chained: Lz4Dec = lz4core.start_after(65536)
+    let chained_reach = lz4core.reach_of(chained)
+
+    if verdict == 0 and fault == 0 and made + took + reach >= 0
+        hal.uart.write("!")
+    if mm + ll + lmd + tl + tm + cont + bound > 0 and mo > 0
+        hal.uart.write("=")
+    if more_l and more_m and chained_reach > 0 and out >= copies
+        hal.uart.write("?")
+    if f_trunc + f_zero + f_far + f_full + f_end > 0
+        hal.uart.write("#")
+
+    hal.uart.write("lz4-nv: a window at a time, and never past its end\n")
