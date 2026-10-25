@@ -1,0 +1,178 @@
+// lz4xxh.nv — XXH32, because every checksum in the LZ4 frame format is
+// one and nothing on this registry publishes the algorithm yet.
+//
+// WHY IT IS A MODULE HERE AND NOT A DEPENDENCY
+//
+// Searched the registry before writing it: there is no xxhash package.
+// crc-nv publishes CRC-32 and its relatives, which are a different
+// family with a different purpose — a CRC detects burst errors on a
+// wire, and XXH32 is a non-cryptographic *hash* chosen for throughput.
+// So the algorithm lives here, spelled `Lz4Xxh32` and `lz4xxh`, and the
+// package's report asks for an `xxhash-nv` row on the grid: zstd-nv
+// needs XXH64 for exactly the same reason, and two copies of one
+// algorithm family on one registry is a duplication with a fix.
+//
+// THE FRAME USES IT THREE TIMES, AND THEY ARE THREE DIFFERENT CHECKS:
+//
+//   the HEADER checksum   one byte, the second byte of the XXH32 of
+//                         the descriptor's own bytes.  Catches a
+//                         mistyped or truncated header before a decoder
+//                         sizes anything from it.
+//   a BLOCK checksum      four bytes after each block, over the block
+//                         AS STORED — compressed if it is compressed.
+//                         Lets a reader find the damaged block in a
+//                         long file rather than only knowing the file
+//                         is wrong.
+//   the CONTENT checksum  four bytes at the end, over the whole
+//                         DECOMPRESSED content.  A different promise:
+//                         the blocks were intact and what they produced
+//                         was still not what was compressed.
+//
+// A reader who conflates the last two will compare the wrong bytes and
+// get a mismatch on a perfectly good file, so each has its own fault in
+// `lz4error` rather than one "checksum" variant.
+//
+// XXH32 IS NOT A CHECKSUM IN THE CRC SENSE.  It detects accidental
+// corruption very well and is not cryptographic: an adversary who can
+// choose the bytes can produce a collision.  These are integrity checks
+// against a failing disk or a truncated download, and the format's
+// specification says exactly that much.
+
+// A running XXH32 between chunks.
+//
+// Carried by value like every other state in this package: `feed`
+// answers the next one.  The four accumulators are the algorithm's, the
+// buffer holds up to 15 bytes that did not fill a stripe, and `total` is
+// the length the finalisation mixes in.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println("${lz4xxh.start(0).total}")                   // 0
+// ```
+pub struct Lz4Xxh32
+    // The four 32-bit lanes, seeded from `seed` at the start.
+    v1: Int
+    v2: Int
+    v3: Int
+    v4: Int
+    // Bytes seen but not yet folded into a lane: `0 ..= 15`.
+    tail: Bytes
+    // Every byte fed so far, which the finalisation mixes in and which
+    // is why two different-length inputs of the same bytes differ.
+    total: Int
+    // The seed this state started from.
+    seed: Int
+
+// A running hash from a seed.
+//
+// The LZ4 frame format uses seed 0 everywhere, which is why the
+// one-shot `hash` below takes none.  The parameter is here because a
+// caller using this module for something else should not have to
+// reimplement it.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println("${lz4xxh.start(0).seed}")                    // 0
+// ```
+pub fn start(seed: Int) -> Lz4Xxh32
+    todo("lz4-nv.lz4xxh.start")
+
+// Fold a chunk in; get back the state to fold the next one into.
+//
+// A chunk may be any length, including zero, and a stripe may span as
+// many chunks as the caller likes — the state carries the partial one.
+// That is why this is a state machine rather than a function over a
+// buffer: a streaming reader hashes what each block produced, and the
+// blocks do not land on 16-byte boundaries.
+//
+// ```novo
+// use lz4xxh
+// use std.bytes
+//
+// fn main() [io]
+//     let h = lz4xxh.feed(lz4xxh.start(0), bytes.from_str("abc"))
+//     println("${h.total}")                                 // 3
+// ```
+pub fn feed(h: Lz4Xxh32, chunk: Bytes) -> Lz4Xxh32
+    todo("lz4-nv.lz4xxh.feed")
+
+// Close the hash and answer the 32-bit value.
+//
+// Non-destructive: the state is a value, so a caller may finish a
+// running hash to compare against a checkpoint and go on feeding the
+// state it still holds.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println("${lz4xxh.finish(lz4xxh.start(0))}")          // 46947589
+// ```
+pub fn finish(h: Lz4Xxh32) -> Int
+    todo("lz4-nv.lz4xxh.finish")
+
+// The whole hash of a whole buffer, seed 0.
+//
+// `start` + one `feed` + `finish`, for the caller who has the bytes.
+//
+// ```novo
+// use lz4xxh
+// use std.bytes
+//
+// fn main() [io]
+//     println("${lz4xxh.hash(bytes.zeros(0))}")             // 46947589
+// ```
+pub fn hash(data: Bytes) -> Int
+    todo("lz4-nv.lz4xxh.hash")
+
+// The one byte the frame descriptor's HC field carries.
+//
+// **The step everybody gets wrong**: it is not the low byte of the
+// hash and not the high one — it is the SECOND byte,
+// `(hash >> 8) & 0xFF`, of the XXH32 over the descriptor's bytes from
+// FLG up to but not including HC itself.  A reader who took the low
+// byte gets a mismatch on every valid frame.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println("${lz4xxh.header_byte(46947589)}")            // 93
+// ```
+pub fn header_byte(h: Int) -> Int
+    todo("lz4-nv.lz4xxh.header_byte")
+
+// A 32-bit hash printed as the unsigned decimal `xxhsum` prints.
+//
+// This language's `Int` is 64-bit and signed and an XXH32 fits in it
+// unsigned, so the two agree already — the function is here so that a
+// caller printing a hash does not have to know that, and so that it
+// keeps agreeing if the representation ever changes.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println(lz4xxh.as_unsigned_text(46947589))            // 46947589
+// ```
+pub fn as_unsigned_text(h: Int) -> Str
+    todo("lz4-nv.lz4xxh.as_unsigned_text")
+
+// The number of bytes in one XXH32 stripe: 16.
+//
+// Public because a caller sizing a feed buffer gets a measurable win
+// from feeding whole stripes, and because a test that wants to cross a
+// stripe boundary on purpose needs the number.
+//
+// ```novo
+// use lz4xxh
+//
+// fn main() [io]
+//     println("${lz4xxh.stripe_bytes()}")                   // 16
+// ```
+pub fn stripe_bytes() -> Int
+    todo("lz4-nv.lz4xxh.stripe_bytes")

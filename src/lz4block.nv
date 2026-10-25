@@ -1,0 +1,259 @@
+// lz4block.nv — the block format for a host: `Bytes` in, `Bytes` out,
+// and a buffer the caller sized.
+//
+// THIS MODULE IS `lz4core` WITH THE LOOP WRITTEN ONCE.  Every rule is
+// there — the token's two nibbles, the 255-continuation lengths, the
+// two-byte offset, the end-of-block restrictions, the overlapping copy
+// — and this is the convenience over it for a caller that has the bytes
+// and wants the bytes.  A device uses `lz4core` directly and links none
+// of this.
+//
+// **AN LZ4 BLOCK DOES NOT CARRY ITS OUTPUT SIZE.**  That is the one
+// thing to know before calling anything here.  A DEFLATE stream ends
+// when it says so and a Zstandard frame declares its content size; an
+// LZ4 block ends when its bytes run out, and nothing in it says how
+// many bytes that will produce.  So `decompress` takes a `capacity`,
+// the caller's own bound, and a block that would exceed it is
+// `Lz4OutputFull` rather than an allocation the block chose.  There is
+// no `decompressed_size` in this module because there is nothing to
+// read it from.
+//
+// The frame format is where a size comes from: `lz4frame`'s descriptor
+// has a block-maximum-size field and an optional content size, and
+// `lz4read` uses them so that a caller decoding a `.lz4` file does not
+// have to guess.  A caller holding a bare block — a ZIP entry, a column
+// in a database page, a packet payload — knows the bound from its own
+// container and passes it.
+//
+// THE ENCODER'S TABLE IS THE CALLER'S.  A hash-chain matcher is a head
+// table and a chain, and their size is the whole speed-against-ratio
+// trade.  `table` is where the caller makes it, and the same table
+// passed from one block to the next is what makes linked blocks
+// compress better than independent ones.
+
+use lz4error
+
+// Decompress one block into a buffer of at most `capacity` bytes.
+//
+// `Lz4OutputFull` when the block would produce more, carrying the
+// capacity — which is the caller's number, so the message says what the
+// caller chose rather than what the block wanted.  That fault answers
+// false to `lz4error.is_corrupt`: a buffer too small for a block is a
+// sizing decision meeting a perfectly good block, and a caller that
+// read it as corruption would throw away data it could have had by
+// asking for more room.
+//
+// ```novo
+// use lz4block
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4block.decompress(bytes.zeros(0), 1024)
+//         Ok(b)  => println("${bytes.len(b)}")              // 0
+//         Err(e) => println(e.message())
+// ```
+pub fn decompress(src: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4block.decompress")
+
+// Decompress one block that may match into a prefix.
+//
+// The dictionary and the linked-blocks mode are the same mechanism:
+// LZ4's "block dependence" lets a block match into the 64 KiB before
+// it, and a dictionary is those bytes supplied from outside.  `prefix`
+// is them; a match may reach into it as if it were output this block
+// had already produced.
+//
+// A prefix longer than 64 KiB keeps its last 64 KiB, because that is
+// the furthest a two-byte offset can reach and carrying more would be
+// memory nothing can address.
+//
+// ```novo
+// use lz4block
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4block.decompress_after(bytes.zeros(0), bytes.zeros(64), 1024)
+//         Ok(b)  => println("${bytes.len(b)}")              // 0
+//         Err(e) => println(e.message())
+// ```
+pub fn decompress_after(src: Bytes, prefix: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
+    todo("lz4-nv.lz4block.decompress_after")
+
+// The hash-chain matcher's memory, sized by the caller.
+//
+// A head table of `1 << log` entries and a chain of one entry per
+// window position.  `log` is the whole speed-against-ratio trade: 12 is
+// what the reference encoder's fast mode uses and fits in a processor's
+// cache; 16 finds more matches and does not.
+//
+// The table is a value that is threaded forward, so the same one passed
+// from block to block is what makes linked blocks compress better than
+// independent ones — the matcher keeps seeing the previous block's
+// positions.
+//
+// ```novo
+// use lz4block
+//
+// fn main() [io]
+//     match lz4block.table(12)
+//         Ok(t)  => println("${t.log}")                     // 12
+//         Err(_) => println("out of range")
+// ```
+pub struct Lz4Table
+    // `log2` of the head table's size, `10 ..= 20`.
+    log: Int
+    // The most recent position for each hash.
+    heads: [Int]
+    // The previous position with the same hash, one per window
+    // position.
+    chain: [Int]
+    // How far along a chain the matcher will walk before taking the
+    // best it has found.  The second half of the trade, and separate
+    // from `log` because a small table with a long walk and a large
+    // table with a short one are different points on it.
+    depth: Int
+    // How many bytes the matcher has seen, across blocks.  What a
+    // chain entry's position is measured from.
+    seen: Int
+
+// A matcher table of `1 << log` entries.
+//
+// `Lz4BadParameter` outside `10 ..= 20`: below ten the table finds
+// almost nothing and above twenty it is megabytes, and neither is a
+// point on the curve anyone wants.
+//
+// ```novo
+// use lz4block
+//
+// fn main() [io]
+//     match lz4block.table(21)
+//         Ok(_)  => println("sized")
+//         Err(_) => println("out of range")                 // this one
+// ```
+pub fn table(log: Int) -> Result<Lz4Table, Lz4Fault>
+    todo("lz4-nv.lz4block.table")
+
+// How far along a chain the matcher walks.
+//
+// `Lz4BadParameter` below 1.  One is a greedy first-match search, which
+// is the reference encoder's fast mode; higher numbers are its
+// high-compression mode, and the ratio improves by a few percent for a
+// cost that is roughly linear.
+//
+// ```novo
+// use lz4block
+//
+// fn main() [io]
+//     match lz4block.table(12)
+//         Err(_) => println("out of range")
+//         Ok(t)  =>
+//             match lz4block.with_depth(t, 8)
+//                 Ok(d)  => println("${d.depth}")           // 8
+//                 Err(_) => println("out of range")
+// ```
+pub fn with_depth(t: Lz4Table, depth: Int) -> Result<Lz4Table, Lz4Fault>
+    todo("lz4-nv.lz4block.with_depth")
+
+// A table with nothing remembered, for a block that must decode on its
+// own.
+//
+// What "block independence" means on the encoder's side: the matcher
+// forgets every position from the previous block, so the block it
+// produces reaches back into nothing and a decoder may start at it.
+// The allocation is reused; only the contents are reset.
+//
+// ```novo
+// use lz4block
+//
+// fn main() [io]
+//     match lz4block.table(12)
+//         Err(_) => println("out of range")
+//         Ok(t)  => println("${lz4block.reset(t).seen}")    // 0
+// ```
+pub fn reset(t: Lz4Table) -> Lz4Table
+    todo("lz4-nv.lz4block.reset")
+
+// Compress one block, and answer the table to compress the next one
+// with.
+//
+// A struct rather than a tuple because the table is the load-bearing
+// half for linked blocks — a caller that dropped it would silently get
+// independent blocks and a worse ratio with no error anywhere — and a
+// named field is harder to drop than a second tuple element.
+//
+// ```novo
+// use lz4block
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4block.table(12)
+//         Err(_) => println("out of range")
+//         Ok(t)  =>
+//             match lz4block.compress(bytes.zeros(0), t)
+//                 Ok(c)  => println("${bytes.len(c.data)}") // 0
+//                 Err(e) => println(e.message())
+// ```
+pub struct Lz4Compressed
+    // The block.
+    data: Bytes
+    // The table to compress the next block with.
+    table: Lz4Table
+
+// Compress one block with a greedy hash-chain search.
+//
+// Hash four bytes, walk the chain as far as `depth` allows, take the
+// longest match found, emit it.  Not a lazy matcher and not an optimal
+// parser: one match finder, and the README says so rather than implying
+// otherwise.
+//
+// Input larger than 2 GiB is `Lz4BadParameter`, because a block's
+// offsets are two bytes and its sizes are four, and a caller with more
+// than that wants the frame format rather than one enormous block.
+//
+// ```novo
+// use lz4block
+// use std.bytes
+//
+// fn main() [io]
+//     match lz4block.table(12)
+//         Err(_) => println("out of range")
+//         Ok(t)  =>
+//             match lz4block.compress(bytes.from_str("aaaa"), t)
+//                 Ok(c)  => println("${bytes.len(c.data) > 0}")     // true
+//                 Err(e) => println(e.message())
+// ```
+pub fn compress(src: Bytes, t: Lz4Table) -> Result<Lz4Compressed, Lz4Fault>
+    todo("lz4-nv.lz4block.compress")
+
+// Store a block uncompressed.
+//
+// Not a failure mode — a deliberate one.  A block of incompressible
+// data costs more compressed than stored, and the frame format has a
+// bit in its block size field that says "these bytes are the data".
+// `lz4write` uses this whenever `compress` did not win, which is what
+// makes the worst case `compress_bound` rather than unbounded growth.
+//
+// ```novo
+// use lz4block
+// use std.bytes
+//
+// fn main() [io]
+//     println("${bytes.len(lz4block.stored(bytes.zeros(64)))}")     // 64
+// ```
+pub fn stored(src: Bytes) -> Bytes
+    todo("lz4-nv.lz4block.stored")
+
+// The largest block `n` bytes can compress to: `n + n / 255 + 16`.
+//
+// `lz4core.compress_bound`, re-exported here so that a host caller
+// sizing a buffer does not have to reach into the device module for
+// one number.
+//
+// ```novo
+// use lz4block
+//
+// fn main() [io]
+//     println("${lz4block.compress_bound(1024)}")           // 1044
+// ```
+pub fn compress_bound(n: Int) -> Int
+    todo("lz4-nv.lz4block.compress_bound")

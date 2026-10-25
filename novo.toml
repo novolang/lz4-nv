@@ -1,0 +1,60 @@
+[package]
+name        = "lz4-nv"
+version     = "0.0.2"
+description = "LZ4's block and frame formats, decoded and encoded without performing anything: a block decoder that writes into a caller's buffer and cannot overrun it, a block encoder whose hash-chain table the caller sizes, and the frame format — descriptor, block independence, content and block checksums over XXH32, the end mark and skippable frames — as a feed-and-drain reader and a writer.  The block decoder is `@tier(embedded)` and has a device probe to prove it, because a bootloader decompressing an image is the consumer.  Interface only — every body is a todo()."
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `core`, and it is the layer this package was designed around rather
+# than a layer it happens to fit.  An LZ4 block decoder is a token
+# byte, two counters and a copy; `lz4core` speaks `Int` and `u8` and
+# nothing else, carries its whole state in a `@value` struct, and
+# `tests/embedded_probe.nv` builds it for a Cortex-M so the claim is
+# checked rather than asserted.
+#
+# The one function that takes a stream stays inside the budget by
+# BINDING its cost rather than spending one:
+# `lz4read.read_all<S: Read[e]>(…) -> … [e]` is charged whatever the
+# caller's impl supplies (SPEC § 5.6).
+layer       = "core"
+
+category    = "compression"
+
+tags        = ["lz4", "compression", "block", "frame", "xxhash", "embedded", "bootloader", "sans-io"]
+repository  = "https://github.com/novolang/lz4-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.8.9"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Decompressing an LZ4 block into a buffer you sized"
+
+[dependencies]
+# None, and the absence of bitstream-nv is the deliberate one.
+#
+# The plan's row expected both compressors on this grid to take it.
+# zstd-nv does.  LZ4 does not, because **there is no bit stream in
+# LZ4**: a sequence is a token BYTE whose two nibbles are masked out, a
+# length is a run of whole bytes, an offset is two whole bytes, and the
+# frame descriptor's FLG and BD are single bytes read with a shift and
+# an and.  Nothing in the format is read at a bit boundary that does
+# not fall on a byte boundary, so a bit reader here would be a
+# dependency every consumer downloads and no function uses.
+#
+# No second bit reader is declared either — there is nothing for one to
+# do.  The README's "What this package does not depend on" says it
+# where a reader will see it.
+#
+# XXH32 is `lz4xxh`, a module of this package, because the registry has
+# no xxhash package — searched before writing one.  It is prefixed so
+# that it and zstd-nv's XXH64 can be in one program; the lane report
+# asks for an `xxhash-nv` row so the two can collapse into one
+# dependency.
