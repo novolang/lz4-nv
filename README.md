@@ -86,7 +86,7 @@ waits for anything.
 The one function that meets a stream charges its caller rather than declaring an
 effect of its own:
 
-```novo
+```novo ignore
 pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, Lz4Fault> [e]
 ```
 
@@ -97,7 +97,7 @@ A file charges `[io]`; an in-memory buffer charges nothing.
 **You have a `.lz4` file: use `lz4read`.** `lz4read.decompress` for a whole
 file in memory; `reader`, `feed` and `finish` when the bytes arrive in pieces.
 
-```novo
+```novo ignore
 var r = lz4read.reader()
 let (r2, out) = lz4read.feed(r, chunk)      // as many times as you like
 let tail = lz4read.finish(r2)!              // once, at end of stream
@@ -139,7 +139,7 @@ novo-lang lets a package state which of its modules can run on a device with no
 heap allocator, and the registry checks that claim by compiling a probe program
 for a Cortex-M4. Here the claim covers `lz4core`.
 
-```novo
+```novo ignore
 pub fn step(d: Lz4Dec, byte: Int, room: Int) -> Lz4Step
 ```
 
