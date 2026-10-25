@@ -1,6 +1,6 @@
 [package]
 name        = "lz4-nv"
-version     = "0.0.2"
+version     = "0.0.3"
 description = "LZ4's block and frame formats, decoded and encoded without performing anything: a block decoder that writes into a caller's buffer and cannot overrun it, a block encoder whose hash-chain table the caller sizes, and the frame format — descriptor, block independence, content and block checksums over XXH32, the end mark and skippable frames — as a feed-and-drain reader and a writer.  The block decoder is `@tier(embedded)` and has a device probe to prove it, because a bootloader decompressing an image is the consumer.  Interface only — every body is a todo()."
 license     = "Apache-2.0"
 
@@ -29,7 +29,7 @@ category    = "compression"
 tags        = ["lz4", "compression", "block", "frame", "xxhash", "embedded", "bootloader", "sans-io"]
 repository  = "https://github.com/novolang/lz4-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.21.1"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

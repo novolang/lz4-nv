@@ -34,6 +34,8 @@
 
 use lz4frame
 use lz4block
+use lz4error
+use lz4xxh
 
 // A writer mid-frame.
 //

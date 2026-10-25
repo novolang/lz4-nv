@@ -64,6 +64,9 @@
 // fn main() [io]
 //     println("${lz4read.total_in(lz4read.reader())}")      // 0
 // ```
+use lz4error
+use lz4frame
+
 pub struct Lz4Reader
     // Where the machine is: in a magic number, in a descriptor, in a
     // block size field, in a block, in a block checksum, in the content
