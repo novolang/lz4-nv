@@ -1,0 +1,227 @@
+// lz4core_tests.nv — the byte-at-a-time block decoder: the token rules,
+// every fault code, and the end-of-block rules.
+//
+// The blocks are written out by hand from the block format document
+// (lz4_Block_format.md): a token with the literal length in its high
+// nibble and the match length minus four in its low one, 255-valued
+// continuation bytes, two offset bytes, and a last sequence of literals.
+
+use std.bytes
+use std.test
+use lz4core
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+// What a driver loop of the module header sees: the fault code the block
+// ended on, and the output as hex.
+struct Outcome
+    fault: Int
+    out: Str
+    dec: Lz4Dec
+
+// Feed every byte of `block` with `cap` bytes of room after `prefix`.
+fn run(block: Str, prefix: Str, cap: Int) -> Outcome
+    let src = hex(block)
+    let pre = hex(prefix)
+    var out = pre + bytes.zeros(cap)
+    var d = lz4core.start_after(bytes.len(pre))
+    var pos = bytes.len(pre)
+    for i in 0..bytes.len(src)
+        let s = lz4core.step(d, bytes.byte_at(src, i) ?? 0, bytes.len(pre) + cap - pos)
+        d = s.dec
+        if s.action == lz4core.action_literal()
+            bytes.set_u8(out, pos, s.literal)
+            pos = pos + 1
+        else if s.action == lz4core.action_copy()
+            for k in 0..s.length
+                bytes.set_u8(out, pos + k, bytes.byte_at(out, pos + k - s.offset) ?? 0)
+            pos = pos + s.length
+    let code = lz4core.finish(d)
+    Outcome { fault: code, out: bytes.to_hex(bytes.slice(out, bytes.len(pre), pos)), dec: d }
+
+@test
+fn test_the_constants_are_the_formats() [io]
+    test.assert_eq(lz4core.min_match(), 4)
+    test.assert_eq(lz4core.last_literals(), 5)
+    test.assert_eq(lz4core.last_match_distance(), 12)
+    test.assert_eq(lz4core.max_offset(), 65535)
+    test.assert_eq(lz4core.action_none(), 0)
+    test.assert_eq(lz4core.action_literal(), 1)
+    test.assert_eq(lz4core.action_copy(), 2)
+    test.assert_eq(lz4core.fault_truncated(), 1)
+    test.assert_eq(lz4core.fault_zero_offset(), 2)
+    test.assert_eq(lz4core.fault_offset_too_large(), 3)
+    test.assert_eq(lz4core.fault_output_full(), 4)
+    test.assert_eq(lz4core.fault_bad_block_end(), 5)
+
+@test
+fn test_a_token_has_two_nibbles() [io]
+    test.case("the high nibble is the literal length, the low one the match length minus four")
+    test.assert_eq(lz4core.token_literals(0x52), 5)
+    test.assert_eq(lz4core.token_match(0x52), 6)
+    test.assert_eq(lz4core.token_literals(0x00), 0)
+    test.assert_eq(lz4core.token_match(0x00), 4)
+    test.case("a nibble of 15 continues into extra bytes")
+    test.assert(lz4core.needs_more_literals(0xF3))
+    test.assert(not lz4core.needs_more_literals(0xE3))
+    test.assert(lz4core.needs_more_match(0x3F))
+    test.assert(not lz4core.needs_more_match(0x3E))
+    test.assert_eq(lz4core.token_literals(0xF3), 15)
+    test.assert_eq(lz4core.token_match(0x3F), 19)
+
+@test
+fn test_make_token_is_the_encoders_side_of_the_nibbles() [io]
+    test.assert_eq(lz4core.make_token(5, 6), 0x52)
+    test.case("lengths of 15 or more saturate their nibble")
+    test.assert_eq(lz4core.make_token(20, 100), 0xFF)
+    test.assert_eq(lz4core.make_token(15, 19), 0xFF)
+    test.assert_eq(lz4core.make_token(14, 18), 0xEE)
+    test.case("a last sequence has no match: the low nibble is zero")
+    test.assert_eq(lz4core.make_token(7, 0), 0x70)
+    test.assert_eq(lz4core.make_token(0, 0), 0x00)
+    test.case("a match below the minimum, or a negative length, is not representable")
+    test.assert_eq(lz4core.make_token(3, 2), -1)
+    test.assert_eq(lz4core.make_token(3, 1), -1)
+    test.assert_eq(lz4core.make_token(-1, 4), -1)
+    test.assert_eq(lz4core.make_token(1, -4), -1)
+    test.assert_eq(lz4core.make_token(0, 4), 0x00)
+
+@test
+fn test_continuation_bytes_and_the_compress_bound() [io]
+    test.case("a length below 15 fits its nibble")
+    test.assert_eq(lz4core.continuation_bytes(0), 0)
+    test.assert_eq(lz4core.continuation_bytes(14), 0)
+    test.case("each byte past the nibble carries 255, and an exact multiple costs a zero byte")
+    test.assert_eq(lz4core.continuation_bytes(15), 1)
+    test.assert_eq(lz4core.continuation_bytes(269), 1)
+    test.assert_eq(lz4core.continuation_bytes(270), 2)
+    test.assert_eq(lz4core.continuation_bytes(525), 3)
+    test.case("the bound is n + n / 255 + 16")
+    test.assert_eq(lz4core.compress_bound(0), 16)
+    test.assert_eq(lz4core.compress_bound(-5), 16)
+    test.assert_eq(lz4core.compress_bound(255), 272)
+    test.assert_eq(lz4core.compress_bound(1000), 1019)
+
+@test
+fn test_a_block_of_literals_only() [io]
+    test.case("0x50, five literals: the shortest block that ends the way the format wants")
+    let o = run("5068656c6c6f", "", 16)
+    test.assert_eq(o.fault, 0)
+    test.assert_eq_str(o.out, "68656c6c6f")
+    test.assert_eq(lz4core.consumed_by(o.dec), 6)
+    test.assert_eq(lz4core.produced_by(o.dec), 5)
+    test.case("0x00 is the empty block")
+    let e = run("00", "", 16)
+    test.assert_eq(e.fault, 0)
+    test.assert_eq_str(e.out, "")
+    test.case("fewer than five literals are fine when no match came before")
+    let two = run("206162", "", 16)
+    test.assert_eq(two.fault, 0)
+    test.assert_eq_str(two.out, "6162")
+
+@test
+fn test_a_match_copies_forwards_and_may_overlap_itself() [io]
+    test.case("one literal, then offset 1 for 14 bytes: a run of 'a'; five literals follow")
+    let o = run("1a6101005061616161" + "61", "", 64)
+    test.assert_eq(o.fault, 0)
+    test.assert_eq_str(o.out, "61616161616161616161616161616161616161" + "61")
+    test.case("offset 2 repeats a pair")
+    let p = run("2a6162020050" + "6162636465", "", 64)
+    test.assert_eq(p.fault, 0)
+    test.assert_eq_str(p.out, "6162" + "6162616261626162616261626162" + "6162636465")
+
+@test
+fn test_continuation_bytes_extend_both_lengths() [io]
+    test.case("a literal length of 15 + 0 = 15")
+    let lits = "f000" + "6162636465666768696a6b6c6d6e6f"
+    let a = run(lits, "", 64)
+    test.assert_eq(a.fault, 0)
+    test.assert_eq(lz4core.produced_by(a.dec), 15)
+    test.case("a literal length of 15 + 255 + 1 = 271")
+    var long = "f0ff01"
+    for _ in 0..271
+        long = long + "41"
+    let b = run(long, "", 300)
+    test.assert_eq(b.fault, 0)
+    test.assert_eq(lz4core.produced_by(b.dec), 271)
+    test.case("a match length of 4 + 15 + 255 + 3 = 277, then five literals")
+    let c = run("1f6101" + "00ff03" + "5062636465" + "66", "", 400)
+    test.assert_eq(c.fault, 0)
+    test.assert_eq(lz4core.produced_by(c.dec), 1 + 277 + 5)
+
+@test
+fn test_a_dictionary_prefix_lets_a_match_reach_before_the_output() [io]
+    test.case("no literals, offset 3 into a 3-byte prefix, length 7, then five literals")
+    let o = run("0303005061626364" + "65", "616263", 64)
+    test.assert_eq(o.fault, 0)
+    test.assert_eq_str(o.out, "61626361626361" + "6162636465")
+    test.assert_eq(lz4core.reach_of(o.dec), 3 + 12)
+    test.case("a shorter prefix cannot be reached into")
+    let s = run("0303005061626364" + "65", "6162", 64)
+    test.assert_eq(s.fault, lz4core.fault_offset_too_large())
+    test.case("a negative prefix is no prefix")
+    test.assert_eq(lz4core.reach_of(lz4core.start_after(-7)), 0)
+    test.assert_eq(lz4core.reach_of(lz4core.start_after(65536)), 65536)
+    test.assert_eq(lz4core.reach_of(lz4core.start()), 0)
+
+@test
+fn test_every_malformed_block_ends_on_its_own_fault() [io]
+    test.case("a zero offset")
+    test.assert_eq(run("10610000", "", 16).fault, lz4core.fault_zero_offset())
+    test.case("an offset past the start of the output")
+    test.assert_eq(run("10610500", "", 16).fault, lz4core.fault_offset_too_large())
+    test.case("a block cut inside its literals, its offset, its continuation bytes")
+    test.assert_eq(run("50616263", "", 16).fault, lz4core.fault_truncated())
+    test.assert_eq(run("106101", "", 16).fault, lz4core.fault_truncated())
+    test.assert_eq(run("116101", "", 16).fault, lz4core.fault_truncated())
+    test.assert_eq(run("f0ff", "", 16).fault, lz4core.fault_truncated())
+    test.assert_eq(run("1f610100ff", "", 16).fault, lz4core.fault_truncated())
+    test.case("no bytes at all is not a block")
+    test.assert_eq(run("", "", 16).fault, lz4core.fault_truncated())
+    test.case("a block that ends right after a match has no last literals")
+    test.assert_eq(run("11610100", "", 16).fault, lz4core.fault_bad_block_end())
+    test.case("fewer than five literals at the end")
+    test.assert_eq(run("1a6101004061616161", "", 64).fault, lz4core.fault_bad_block_end())
+    test.case("a last match that starts closer than twelve bytes to the end")
+    test.assert_eq(run("11610100506162636465", "", 64).fault, lz4core.fault_bad_block_end())
+
+@test
+fn test_a_step_never_writes_past_the_room_it_was_given() [io]
+    test.case("a literal with no room left")
+    test.assert_eq(run("5061626364", "", 0).fault, lz4core.fault_output_full())
+    test.case("a match longer than the room")
+    let o = run("1a610100", "", 10)
+    test.assert_eq(o.fault, lz4core.fault_output_full())
+    test.case("a match that fits exactly")
+    test.assert_eq(run("0f010000" + "506162636465", "6162", 24).fault, 0)
+    test.assert_eq(run("0f010000" + "506162636465", "6162", 23).fault, lz4core.fault_output_full())
+
+@test
+fn test_a_faulted_decoder_consumes_and_does_nothing() [io]
+    var d = lz4core.start()
+    let first = lz4core.step(d, 0x10, 4)
+    d = first.dec
+    let bad = lz4core.step(lz4core.step(lz4core.step(d, 0x61, 4).dec, 0x00, 4).dec, 0x00, 4)
+    test.assert_eq(lz4core.fault_of(bad.dec), lz4core.fault_zero_offset())
+    test.assert_eq(bad.action, lz4core.action_none())
+    let after = lz4core.step(bad.dec, 0x61, 4)
+    test.assert_eq(after.action, lz4core.action_none())
+    test.assert_eq(lz4core.fault_of(after.dec), lz4core.fault_zero_offset())
+    test.assert_eq(lz4core.consumed_by(after.dec), 5)
+    test.assert_eq(lz4core.finish(after.dec), lz4core.fault_zero_offset())
+    test.assert_eq(lz4core.produced_by(after.dec), 1)
+
+@test
+fn test_a_step_reports_only_what_its_action_names() [io]
+    let lit = lz4core.step(lz4core.step(lz4core.start(), 0x10, 4).dec, 0x7a, 4)
+    test.assert_eq(lit.action, lz4core.action_literal())
+    test.assert_eq(lit.literal, 0x7a)
+    test.assert_eq(lit.offset, 0)
+    test.assert_eq(lit.length, 0)
+    let quiet = lz4core.step(lz4core.start(), 0x10, 4)
+    test.assert_eq(quiet.action, lz4core.action_none())
+    test.assert_eq(quiet.literal, 0)
+    test.case("a byte above 255 is read as its low eight bits")
+    let masked = lz4core.step(lz4core.step(lz4core.start(), 0x110, 4).dec, 0x17a, 4)
+    test.assert_eq(masked.literal, 0x7a)

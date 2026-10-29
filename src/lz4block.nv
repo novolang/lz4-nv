@@ -1,14 +1,14 @@
 // lz4block.nv — the block format for a host: `Bytes` in, `Bytes` out,
 // and a buffer the caller sized.
 //
-// THIS MODULE IS `lz4core` WITH THE LOOP WRITTEN ONCE.  Every rule is
+// This module is `lz4core` with the loop written once.  Every rule is
 // there — the token's two nibbles, the 255-continuation lengths, the
 // two-byte offset, the end-of-block restrictions, the overlapping copy
 // — and this is the convenience over it for a caller that has the bytes
 // and wants the bytes.  A device uses `lz4core` directly and links none
 // of this.
 //
-// **AN LZ4 BLOCK DOES NOT CARRY ITS OUTPUT SIZE.**  That is the one
+// An LZ4 block does not carry its output size.  That is the one
 // thing to know before calling anything here.  A DEFLATE stream ends
 // when it says so and a Zstandard frame declares its content size; an
 // LZ4 block ends when its bytes run out, and nothing in it says how
@@ -25,12 +25,16 @@
 // in a database page, a packet payload — knows the bound from its own
 // container and passes it.
 //
-// THE ENCODER'S TABLE IS THE CALLER'S.  A hash-chain matcher is a head
+// The encoder's table is the caller's.  A hash-chain matcher is a head
 // table and a chain, and their size is the whole speed-against-ratio
 // trade.  `table` is where the caller makes it, and the same table
 // passed from one block to the next is what makes linked blocks
 // compress better than independent ones.
 
+use std.bytes
+use std.int
+use std.list
+use lz4core
 use lz4error
 
 // Decompress one block into a buffer of at most `capacity` bytes.
@@ -48,12 +52,12 @@ use lz4error
 // use std.bytes
 //
 // fn main() [io]
-//     match lz4block.decompress(bytes.zeros(0), 1024)
+//     match lz4block.decompress(bytes.zeros(1), 1024)
 //         Ok(b)  => println("${bytes.len(b)}")              // 0
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress(src: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4block.decompress")
+    decompress_after(src, bytes.zeros(0), capacity)
 
 // Decompress one block that may match into a prefix.
 //
@@ -72,12 +76,20 @@ pub fn decompress(src: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
 // use std.bytes
 //
 // fn main() [io]
-//     match lz4block.decompress_after(bytes.zeros(0), bytes.zeros(64), 1024)
+//     match lz4block.decompress_after(bytes.zeros(1), bytes.zeros(64), 1024)
 //         Ok(b)  => println("${bytes.len(b)}")              // 0
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress_after(src: Bytes, prefix: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4block.decompress_after")
+    if capacity < 0
+        Err(Lz4BadParameter(capacity))
+    else
+        let plen0 = bytes.len(prefix)
+        let history = if plen0 > lz4core.max_offset()
+            bytes.slice(prefix, plen0 - lz4core.max_offset(), plen0)
+        else
+            prefix
+        run_decoder(src, history, capacity)
 
 // The hash-chain matcher's memory, sized by the caller.
 //
@@ -115,6 +127,10 @@ pub struct Lz4Table
     // How many bytes the matcher has seen, across blocks.  What a
     // chain entry's position is measured from.
     seen: Int
+    // The last 64 KiB less one byte that the matcher has seen: the
+    // history a block that is linked to the ones before it may match
+    // into.  Empty after `reset`.
+    window: Bytes
 
 // A matcher table of `1 << log` entries.
 //
@@ -131,7 +147,11 @@ pub struct Lz4Table
 //         Err(_) => println("out of range")                 // this one
 // ```
 pub fn table(log: Int) -> Result<Lz4Table, Lz4Fault>
-    todo("lz4-nv.lz4block.table")
+    if log < 10 or log > 20
+        Err(Lz4BadParameter(log))
+    else
+        Ok(Lz4Table { log: log, heads: list.zeros(1 << log), chain: list.zeros(CHAIN_SLOTS),
+                      depth: 1, seen: 0, window: bytes.zeros(0) })
 
 // How far along a chain the matcher walks.
 //
@@ -152,7 +172,11 @@ pub fn table(log: Int) -> Result<Lz4Table, Lz4Fault>
 //                 Err(_) => println("out of range")
 // ```
 pub fn with_depth(t: Lz4Table, depth: Int) -> Result<Lz4Table, Lz4Fault>
-    todo("lz4-nv.lz4block.with_depth")
+    if depth < 1
+        Err(Lz4BadParameter(depth))
+    else
+        Ok(Lz4Table { log: t.log, heads: t.heads, chain: t.chain, depth: depth,
+                      seen: t.seen, window: t.window })
 
 // A table with nothing remembered, for a block that must decode on its
 // own.
@@ -160,7 +184,8 @@ pub fn with_depth(t: Lz4Table, depth: Int) -> Result<Lz4Table, Lz4Fault>
 // What "block independence" means on the encoder's side: the matcher
 // forgets every position from the previous block, so the block it
 // produces reaches back into nothing and a decoder may start at it.
-// The allocation is reused; only the contents are reset.
+// The table keeps its size and depth; its positions and its window are
+// cleared.
 //
 // ```novo
 // use lz4block
@@ -171,12 +196,13 @@ pub fn with_depth(t: Lz4Table, depth: Int) -> Result<Lz4Table, Lz4Fault>
 //         Ok(t)  => println("${lz4block.reset(t).seen}")    // 0
 // ```
 pub fn reset(t: Lz4Table) -> Lz4Table
-    todo("lz4-nv.lz4block.reset")
+    Lz4Table { log: t.log, heads: list.zeros(1 << t.log), chain: list.zeros(CHAIN_SLOTS),
+               depth: t.depth, seen: 0, window: bytes.zeros(0) }
 
 // Compress one block, and answer the table to compress the next one
 // with.
 //
-// A struct rather than a tuple because the table is the load-bearing
+// A struct rather than a tuple because the table is the essential
 // half for linked blocks — a caller that dropped it would silently get
 // independent blocks and a worse ratio with no error anywhere — and a
 // named field is harder to drop than a second tuple element.
@@ -203,7 +229,7 @@ pub struct Lz4Compressed
 //
 // Hash four bytes, walk the chain as far as `depth` allows, take the
 // longest match found, emit it.  Not a lazy matcher and not an optimal
-// parser: one match finder, and the README says so rather than implying
+// parser: one match finder, and the readme says so rather than implying
 // otherwise.
 //
 // Input larger than 2 GiB is `Lz4BadParameter`, because a block's
@@ -223,7 +249,11 @@ pub struct Lz4Compressed
 //                 Err(e) => println(e.message())
 // ```
 pub fn compress(src: Bytes, t: Lz4Table) -> Result<Lz4Compressed, Lz4Fault>
-    todo("lz4-nv.lz4block.compress")
+    let n = bytes.len(src)
+    if n > MAX_INPUT
+        Err(Lz4BadParameter(n))
+    else
+        Ok(encode_block(src, t))
 
 // Store a block uncompressed.
 //
@@ -241,7 +271,7 @@ pub fn compress(src: Bytes, t: Lz4Table) -> Result<Lz4Compressed, Lz4Fault>
 //     println("${bytes.len(lz4block.stored(bytes.zeros(64)))}")     // 64
 // ```
 pub fn stored(src: Bytes) -> Bytes
-    todo("lz4-nv.lz4block.stored")
+    bytes.clone(src)
 
 // The largest block `n` bytes can compress to: `n + n / 255 + 16`.
 //
@@ -256,4 +286,175 @@ pub fn stored(src: Bytes) -> Bytes
 //     println("${lz4block.compress_bound(1024)}")           // 1044
 // ```
 pub fn compress_bound(n: Int) -> Int
-    todo("lz4-nv.lz4block.compress_bound")
+    lz4core.compress_bound(n)
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The chain has one slot per window position: 65536 of them, indexed by
+// a position's low sixteen bits.
+const CHAIN_SLOTS = 65536
+
+// A block's offsets are two bytes and its sizes are four, so a block
+// is at most 2 GiB less one byte.
+const MAX_INPUT = 2147483647
+
+// A new working buffer that holds the `used` bytes of `buf` and has room
+// for `need`, doubling up to `limit` bytes.
+fn grown(buf: Bytes, used: Int, need: Int, limit: Int) -> Bytes
+    let doubled = if 2 * bytes.len(buf) < limit
+        2 * bytes.len(buf)
+    else
+        limit
+    var bigger = bytes.zeros((if doubled > need then doubled else need))
+    bytes.copy_into(bigger, 0, buf, 0, used)
+    bigger
+
+// Where the decoder stopped, as the fault a host caller reads.  `at` is
+// the index in the compressed block of the byte that stopped it.
+fn fault_for(code: Int, at: Int, capacity: Int, distance: Int, available: Int) -> Lz4Fault
+    if code == lz4core.fault_zero_offset()
+        Lz4ZeroOffset(at)
+    else if code == lz4core.fault_offset_too_large()
+        Lz4OffsetTooLarge(at, distance, available)
+    else if code == lz4core.fault_output_full()
+        Lz4OutputFull(at, capacity)
+    else if code == lz4core.fault_bad_block_end()
+        Lz4BadBlockEnd(at)
+    else
+        Lz4TruncatedStream(at)
+
+// Run `lz4core` over the block.  The working buffer holds the prefix
+// first and the output after it, so a match reads `offset` bytes back
+// from the write position whether it lands in the prefix or in the
+// output.
+fn run_decoder(src: Bytes, history: Bytes, capacity: Int) -> Result<Bytes, Lz4Fault>
+    let plen = bytes.len(history)
+    let limit = plen + capacity
+    let first = plen + (if capacity < 4 * bytes.len(src) then capacity else 4 * bytes.len(src))
+    var buf = bytes.zeros((if first < 64 then 64 else first))
+    bytes.copy_into(buf, 0, history, 0, plen)
+    var d = lz4core.start_after(plen)
+    var pos = plen
+    var i = 0
+    let n = bytes.len(src)
+    var stop: ?Lz4Fault = None
+    while i < n and stop == None
+        let b = bytes.byte_at(src, i) ?? 0
+        let s = lz4core.step(d, b, limit - pos)
+        if lz4core.fault_of(s.dec) != 0
+            let distance = d.offset | (b << 8)
+            stop = Some(fault_for(lz4core.fault_of(s.dec), i, capacity, distance, lz4core.reach_of(d)))
+        else if s.action == lz4core.action_literal()
+            if pos + 1 > bytes.len(buf)
+                buf = grown(buf, pos, pos + 1, limit)
+            bytes.set_u8(buf, pos, s.literal)
+            pos = pos + 1
+        else if s.action == lz4core.action_copy()
+            if pos + s.length > bytes.len(buf)
+                buf = grown(buf, pos, pos + s.length, limit)
+            for k in 0..s.length
+                bytes.set_u8(buf, pos + k, bytes.byte_at(buf, pos + k - s.offset) ?? 0)
+            pos = pos + s.length
+        d = s.dec
+        i = i + 1
+    match stop
+        Some(f) => Err(f)
+        None    =>
+            let code = lz4core.finish(d)
+            if code == 0
+                Ok(bytes.slice(buf, plen, pos))
+            else
+                Err(fault_for(code, n, capacity, 0, 0))
+
+// The 32-bit word at `i`, hashed to `log` bits (Fibonacci hashing).
+fn hash4(buf: Bytes, i: Int, log: Int) -> Int
+    (int.wrapping_mul(bytes.u32_le_at(buf, i) ?? 0, 2654435761) & 0xFFFFFFFF) >> (32 - log)
+
+// Record position `i` of `buf` under its hash.  Positions are stored as
+// global position plus one, so that 0 means empty.
+fn remember(buf: Bytes, i: Int, origin: Int, log: Int, var heads: [Int], var chain: [Int])
+    let h = hash4(buf, i, log)
+    let g = origin + i
+    chain[g & (CHAIN_SLOTS - 1)] = heads[h]
+    heads[h] = g + 1
+
+// How many bytes agree between `buf` at `a` and at `b`, stopping before
+// position `limit`.
+fn common_run(buf: Bytes, a: Int, b: Int, limit: Int) -> Int
+    var k = 0
+    while b + k < limit and bytes.byte_at(buf, a + k) == bytes.byte_at(buf, b + k)
+        k = k + 1
+    k
+
+// The bytes that continue a length of `v` past a saturated nibble: one
+// 255 per full 255 and a final byte below 255.
+fn continuation(v: Int) -> Bytes
+    let full = v / 255
+    var out = bytes.zeros(full + 1)
+    bytes.fill(out, 0, full, 255)
+    bytes.set_u8(out, full, v % 255)
+    out
+
+// One sequence: the token, the literal continuation, the literals, and
+// for a sequence with a match the offset and the match continuation.
+fn sequence(buf: Bytes, anchor: Int, i: Int, offset: Int, mlen: Int) -> Bytes
+    let lits = i - anchor
+    var out = bytes.u8(lz4core.make_token(lits, mlen))
+    if lits >= 15
+        out = out + continuation(lits - 15)
+    out = out + bytes.slice(buf, anchor, i)
+    if mlen > 0
+        out = out + bytes.u16_le(offset)
+        if mlen - lz4core.min_match() >= 15
+            out = out + continuation(mlen - lz4core.min_match() - 15)
+    out
+
+// Greedy hash-chain encoding of `src` after the table's window.
+fn encode_block(src: Bytes, t: Lz4Table) -> Lz4Compressed
+    let wlen = bytes.len(t.window)
+    let buf = t.window + src
+    let n = bytes.len(buf)
+    let origin = t.seen - wlen
+    var heads = list.clone(t.heads)
+    var chain = list.clone(t.chain)
+    var parts: [Bytes] = []
+    let last_start = n - lz4core.last_match_distance()
+    let match_limit = n - lz4core.last_literals()
+    var anchor = wlen
+    var i = wlen
+    while i <= last_start
+        var best_len = 0
+        var best_off = 0
+        var cand = heads[hash4(buf, i, t.log)] - 1
+        var steps = 0
+        while cand >= 0 and steps < t.depth
+            let local = cand - origin
+            if local < 0 or i - local > lz4core.max_offset()
+                cand = -1
+            else
+                let run = common_run(buf, local, i, match_limit)
+                if run > best_len
+                    best_len = run
+                    best_off = i - local
+                cand = chain[cand & (CHAIN_SLOTS - 1)] - 1
+                steps = steps + 1
+        remember(buf, i, origin, t.log, var heads, var chain)
+        if best_len >= lz4core.min_match()
+            list.push(parts, sequence(buf, anchor, i, best_off, best_len))
+            var k = i + 1
+            while k < i + best_len and k <= last_start
+                remember(buf, k, origin, t.log, var heads, var chain)
+                k = k + 1
+            i = i + best_len
+            anchor = i
+        else
+            i = i + 1
+    list.push(parts, sequence(buf, anchor, n, 0, 0))
+    let keep = if n > lz4core.max_offset()
+        lz4core.max_offset()
+    else
+        n
+    Lz4Compressed {
+        data: bytes.concat(parts),
+        table: Lz4Table { log: t.log, heads: heads, chain: chain, depth: t.depth,
+                          seen: t.seen + bytes.len(src), window: bytes.slice(buf, n - keep, n) } }

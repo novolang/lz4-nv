@@ -1,7 +1,7 @@
 // lz4core.nv — the block decoder a device runs: `Int` and `u8`, a
 // `@value` state, and an output the caller owns.
 //
-// WHY THERE IS A SECOND MODULE.  `lz4block` speaks `Bytes`, and `Bytes`
+// Why there is a second module.  `lz4block` speaks `Bytes`, and `Bytes`
 // does not link at the embedded tier: the embedded runtime defines no
 // `novo_bytes_*` symbol, so a device that called one would fail at the
 // linker rather than at the type checker.  One host-only function
@@ -9,7 +9,7 @@
 // whether or not the firmware calls it, so the half a device uses is
 // its own module and takes and returns integers.
 //
-// THE CONSUMER IS A BOOTLOADER.  A device that updates itself over the
+// The consumer is a bootloader.  A device that updates itself over the
 // air receives a compressed image, and the part of it that decompresses
 // runs before the application does: no heap, a few kilobytes of stack,
 // and an output buffer that is the flash page it is about to write.
@@ -17,7 +17,7 @@
 // counters and a copy — and this module is that decoder with the loop
 // left to the caller.
 //
-// **THE DECODER CANNOT OVERRUN THE CALLER'S BUFFER.**  An LZ4 block
+// The decoder cannot overrun the caller's buffer.  An LZ4 block
 // does not carry its output size, so a decoder that trusted the block
 // would be one a malformed block could make write past the end of a
 // buffer.  `step` therefore takes `room` — how many output bytes the
@@ -26,7 +26,7 @@
 // this module and it is why `room` is a parameter of every step rather
 // than something the caller checks afterwards.
 //
-// ONE BYTE IN, ONE ACTION OUT.  `step` takes the next compressed byte
+// One byte in, one action out.  `step` takes the next compressed byte
 // and answers what to do: nothing, append this literal, or copy this
 // many bytes from this far back.  A caller's loop is then eight lines
 // and holds no buffer of its own:
@@ -41,17 +41,17 @@
 //         else if s.action == lz4core.action_copy()
 //             // copy s.length bytes from produced - s.offset, forwards
 //
-// A COPY MAY OVERLAP ITS OWN SOURCE, and that is not a bug to guard
+// A copy may overlap its own source, and that is not a bug to guard
 // against — it is how LZ4 encodes a run.  An offset of 1 with a length
 // of 100 is one byte repeated a hundred times, so the copy has to be
-// byte by byte FORWARDS rather than a block move.  A caller that used a
+// byte by byte forwards rather than a block move.  A caller that used a
 // wide move would produce different output for exactly the inputs the
 // encoder likes best.
 //
-// NO `Result` ANYWHERE HERE.  A `@value` struct cannot be a `Result`
+// No `Result` anywhere here.  A `@value` struct cannot be a `Result`
 // payload, and a decoder that allocated to report a refusal would
 // allocate once per byte of a compressed image on a device that has
-// nowhere to allocate.  So the fault is a CODE in the state, `fault_of`
+// nowhere to allocate.  So the fault is a code in the state, `fault_of`
 // reads it, and `lz4block` is where a host caller gets an `Lz4Fault`
 // with an offset in it.
 
@@ -59,7 +59,7 @@
 //
 // A `@value` struct, so it lives in the caller's stack frame with no
 // header, no reference count and no allocation: a bootloader that owns
-// one owns seventy-two bytes of its own frame and nothing else.
+// one owns eighty bytes of its own frame and nothing else.
 //
 // Opaque in practice — the fields are here so the state is reviewable
 // rather than because a caller should read them — and carried by value:
@@ -76,7 +76,7 @@ pub @value
 struct Lz4Dec
     // Which part of a sequence the decoder is in: the token, a literal
     // length continuation, the literals themselves, the two offset
-    // bytes, a match length continuation, or done.  An `Int` rather
+    // bytes, or a match length continuation.  An `Int` rather
     // than an enum because a fieldless enum is still a tagged value and
     // this struct has to stay flat.
     phase: Int
@@ -84,12 +84,14 @@ struct Lz4Dec
     token: Int
     // How many literal bytes are still to be emitted.
     literals: Int
-    // How many match bytes are still to be copied.
+    // The length of the last match, 0 before the first.  The end of the
+    // block is checked against it.
     matched: Int
     // The match distance, `1 ..= 65535`.
     offset: Int
-    // The partial length being accumulated across 255-continuation
-    // bytes.
+    // The length being accumulated across 255-continuation bytes and,
+    // once a sequence's literals are read, how many it had.  The end of
+    // the block is checked against it.
     pending: Int
     // Compressed bytes consumed so far.
     consumed: Int
@@ -100,7 +102,7 @@ struct Lz4Dec
     // dictionary prefix the caller placed in front of the output.
     prefix: Int
     // 0 while the decoder is fine; otherwise the code of the fault it
-    // stopped on.  `fault_of` reads it and `fault_name` names it.
+    // stopped on.  `fault_of` reads it.
     fault: Int
 
 // A decoder at the start of a block.
@@ -112,7 +114,7 @@ struct Lz4Dec
 //     println("${lz4core.fault_of(lz4core.start())}")       // 0
 // ```
 pub fn start() -> Lz4Dec
-    todo("lz4-nv.lz4core.start")
+    start_after(0)
 
 // A decoder that may reach back into a prefix the caller placed in
 // front of the output buffer.
@@ -130,7 +132,9 @@ pub fn start() -> Lz4Dec
 //     println("${lz4core.reach_of(lz4core.start_after(65536))}")    // 65536
 // ```
 pub fn start_after(prefix: Int) -> Lz4Dec
-    todo("lz4-nv.lz4core.start_after")
+    Lz4Dec { phase: PHASE_TOKEN, token: 0, literals: 0, matched: 0, offset: 0,
+             pending: 0, consumed: 0, produced: 0,
+             prefix: (if prefix > 0 then prefix else 0), fault: 0 }
 
 // What one step answered: the decoder after it, and what to do.
 //
@@ -179,7 +183,25 @@ struct Lz4Step
 //     println("${s.action == lz4core.action_none()}")       // true
 // ```
 pub fn step(d: Lz4Dec, byte: Int, room: Int) -> Lz4Step
-    todo("lz4-nv.lz4core.step")
+    var n = d
+    n.set_consumed(d.consumed + 1)
+    let b = byte & 0xFF
+    if d.fault != 0
+        quiet(n)
+    else if d.phase == PHASE_TOKEN
+        token_step(n, b)
+    else if d.phase == PHASE_LIT_LEN
+        literal_length_step(n, d, b)
+    else if d.phase == PHASE_LITERALS
+        literal_step(n, d, b, room)
+    else if d.phase == PHASE_OFFSET_LO
+        n.set_offset(b)
+        n.set_phase(PHASE_OFFSET_HI)
+        quiet(n)
+    else if d.phase == PHASE_OFFSET_HI
+        offset_step(n, d, b, room)
+    else
+        match_length_step(n, d, b, room)
 
 // Nothing to do with this byte: it was a header byte, or the decoder
 // has faulted.  The code is 0.
@@ -191,7 +213,7 @@ pub fn step(d: Lz4Dec, byte: Int, room: Int) -> Lz4Step
 //     println("${lz4core.action_none()}")                   // 0
 // ```
 pub fn action_none() -> Int
-    todo("lz4-nv.lz4core.action_none")
+    0
 
 // Append `literal` to the output.  The code is 1.
 //
@@ -202,7 +224,7 @@ pub fn action_none() -> Int
 //     println("${lz4core.action_literal()}")                // 1
 // ```
 pub fn action_literal() -> Int
-    todo("lz4-nv.lz4core.action_literal")
+    1
 
 // Copy `length` bytes from `offset` back, forwards and byte by byte.
 // The code is 2.
@@ -218,7 +240,7 @@ pub fn action_literal() -> Int
 //     println("${lz4core.action_copy()}")                   // 2
 // ```
 pub fn action_copy() -> Int
-    todo("lz4-nv.lz4core.action_copy")
+    2
 
 // Close the block: 0 if it ended cleanly, otherwise a fault code.
 //
@@ -234,10 +256,23 @@ pub fn action_copy() -> Int
 // use lz4core
 //
 // fn main() [io]
-//     println("${lz4core.finish(lz4core.start())}")         // 0
+//     println("${lz4core.finish(lz4core.start())}")         // 1: no token has arrived
 // ```
 pub fn finish(d: Lz4Dec) -> Int
-    todo("lz4-nv.lz4core.finish")
+    if d.fault != 0
+        d.fault
+    else if d.phase == PHASE_TOKEN
+        if d.consumed == 0
+            fault_truncated()
+        else
+            fault_bad_block_end()
+    else if d.phase == PHASE_OFFSET_LO
+        if d.matched > 0 and (d.pending < last_literals() or d.pending + d.matched < last_match_distance())
+            fault_bad_block_end()
+        else
+            0
+    else
+        fault_truncated()
 
 // The fault code the decoder stopped on, or 0.
 //
@@ -248,7 +283,7 @@ pub fn finish(d: Lz4Dec) -> Int
 //     println("${lz4core.fault_of(lz4core.start())}")       // 0
 // ```
 pub fn fault_of(d: Lz4Dec) -> Int
-    todo("lz4-nv.lz4core.fault_of")
+    d.fault
 
 // Output bytes produced so far.
 //
@@ -259,7 +294,7 @@ pub fn fault_of(d: Lz4Dec) -> Int
 //     println("${lz4core.produced_by(lz4core.start())}")    // 0
 // ```
 pub fn produced_by(d: Lz4Dec) -> Int
-    todo("lz4-nv.lz4core.produced_by")
+    d.produced
 
 // Compressed bytes consumed so far.
 //
@@ -270,7 +305,7 @@ pub fn produced_by(d: Lz4Dec) -> Int
 //     println("${lz4core.consumed_by(lz4core.start())}")    // 0
 // ```
 pub fn consumed_by(d: Lz4Dec) -> Int
-    todo("lz4-nv.lz4core.consumed_by")
+    d.consumed
 
 // How far back a match may legally reach right now: the output produced
 // plus the prefix.
@@ -284,7 +319,7 @@ pub fn consumed_by(d: Lz4Dec) -> Int
 //     println("${lz4core.reach_of(lz4core.start())}")       // 0
 // ```
 pub fn reach_of(d: Lz4Dec) -> Int
-    todo("lz4-nv.lz4core.reach_of")
+    d.produced + d.prefix
 
 // The fault code for a block that stopped mid-sequence: 1.
 //
@@ -295,7 +330,7 @@ pub fn reach_of(d: Lz4Dec) -> Int
 //     println("${lz4core.fault_truncated()}")               // 1
 // ```
 pub fn fault_truncated() -> Int
-    todo("lz4-nv.lz4core.fault_truncated")
+    1
 
 // The fault code for a match offset of zero, which the format
 // forbids: 2.
@@ -307,7 +342,7 @@ pub fn fault_truncated() -> Int
 //     println("${lz4core.fault_zero_offset()}")             // 2
 // ```
 pub fn fault_zero_offset() -> Int
-    todo("lz4-nv.lz4core.fault_zero_offset")
+    2
 
 // The fault code for a match that reaches past what the decoder
 // holds: 3.
@@ -319,11 +354,11 @@ pub fn fault_zero_offset() -> Int
 //     println("${lz4core.fault_offset_too_large()}")        // 3
 // ```
 pub fn fault_offset_too_large() -> Int
-    todo("lz4-nv.lz4core.fault_offset_too_large")
+    3
 
 // The fault code for a step the caller had no room for: 4.
 //
-// **The one that makes this decoder safe on a device.**
+// The one that makes this decoder safe on a device.
 //
 // ```novo
 // use lz4core
@@ -332,7 +367,7 @@ pub fn fault_offset_too_large() -> Int
 //     println("${lz4core.fault_output_full()}")             // 4
 // ```
 pub fn fault_output_full() -> Int
-    todo("lz4-nv.lz4core.fault_output_full")
+    4
 
 // The fault code for a block that broke the end-of-block
 // restrictions: 5.
@@ -344,11 +379,11 @@ pub fn fault_output_full() -> Int
 //     println("${lz4core.fault_bad_block_end()}")           // 5
 // ```
 pub fn fault_bad_block_end() -> Int
-    todo("lz4-nv.lz4core.fault_bad_block_end")
+    5
 
 // The shortest match the format allows: 4 bytes.
 //
-// Which is why a token's match nibble is the length MINUS four: three
+// Which is why a token's match nibble is the length minus four: three
 // bytes cost more to encode than the literals they replace, so length 0
 // in the nibble would be wasted.
 //
@@ -359,7 +394,7 @@ pub fn fault_bad_block_end() -> Int
 //     println("${lz4core.min_match()}")                     // 4
 // ```
 pub fn min_match() -> Int
-    todo("lz4-nv.lz4core.min_match")
+    4
 
 // The literals every block must end with: 5 bytes.
 //
@@ -373,7 +408,7 @@ pub fn min_match() -> Int
 //     println("${lz4core.last_literals()}")                 // 5
 // ```
 pub fn last_literals() -> Int
-    todo("lz4-nv.lz4core.last_literals")
+    5
 
 // How close to the end of a block a match may start: no closer than 12
 // bytes.
@@ -389,7 +424,7 @@ pub fn last_literals() -> Int
 //     println("${lz4core.last_match_distance()}")           // 12
 // ```
 pub fn last_match_distance() -> Int
-    todo("lz4-nv.lz4core.last_match_distance")
+    12
 
 // The furthest back a match may point: 65,535 bytes.
 //
@@ -404,7 +439,7 @@ pub fn last_match_distance() -> Int
 //     println("${lz4core.max_offset()}")                    // 65535
 // ```
 pub fn max_offset() -> Int
-    todo("lz4-nv.lz4core.max_offset")
+    65535
 
 // The literal-length nibble of a token: its high four bits.
 //
@@ -418,7 +453,7 @@ pub fn max_offset() -> Int
 //     println("${lz4core.token_literals(0x3A)}")            // 3
 // ```
 pub fn token_literals(token: Int) -> Int
-    todo("lz4-nv.lz4core.token_literals")
+    (token >> 4) & 0xF
 
 // The match length a token's low nibble names: the nibble plus four.
 //
@@ -432,7 +467,7 @@ pub fn token_literals(token: Int) -> Int
 //     println("${lz4core.token_match(0x3A)}")               // 14
 // ```
 pub fn token_match(token: Int) -> Int
-    todo("lz4-nv.lz4core.token_match")
+    (token & 0xF) + 4
 
 // Whether a token's literal length continues into extra bytes.
 //
@@ -443,7 +478,7 @@ pub fn token_match(token: Int) -> Int
 //     println("${lz4core.needs_more_literals(0xF0)}")       // true
 // ```
 pub fn needs_more_literals(token: Int) -> Bool
-    todo("lz4-nv.lz4core.needs_more_literals")
+    ((token >> 4) & 0xF) == 15
 
 // Whether a token's match length continues into extra bytes.
 //
@@ -454,7 +489,7 @@ pub fn needs_more_literals(token: Int) -> Bool
 //     println("${lz4core.needs_more_match(0x0F)}")          // true
 // ```
 pub fn needs_more_match(token: Int) -> Bool
-    todo("lz4-nv.lz4core.needs_more_match")
+    (token & 0xF) == 15
 
 // A token from a literal length and a match length.
 //
@@ -470,7 +505,21 @@ pub fn needs_more_match(token: Int) -> Bool
 //     println("${lz4core.make_token(3, 14)}")               // 58
 // ```
 pub fn make_token(literals: Int, matched: Int) -> Int
-    todo("lz4-nv.lz4core.make_token")
+    if literals < 0 or matched < 0 or matched > 0 and matched < min_match()
+        -1
+    else
+        let high = if literals > 15
+            15
+        else
+            literals
+        let low = if matched == 0
+            0
+        else
+            if matched - 4 > 15
+                15
+            else
+                matched - 4
+        (high << 4) | low
 
 // How many continuation bytes a length of `n` needs after a saturated
 // nibble.
@@ -487,7 +536,10 @@ pub fn make_token(literals: Int, matched: Int) -> Int
 //     println("${lz4core.continuation_bytes(270)}")         // 2
 // ```
 pub fn continuation_bytes(n: Int) -> Int
-    todo("lz4-nv.lz4core.continuation_bytes")
+    if n < 15
+        0
+    else
+        (n - 15) / 255 + 1
 
 // The largest block `n` bytes can compress to: `n + n / 255 + 16`.
 //
@@ -503,4 +555,138 @@ pub fn continuation_bytes(n: Int) -> Int
 //     println("${lz4core.compress_bound(1024)}")            // 1044
 // ```
 pub fn compress_bound(n: Int) -> Int
-    todo("lz4-nv.lz4core.compress_bound")
+    let m = if n > 0
+        n
+    else
+        0
+    m + m / 255 + 16
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The phases of a sequence, in the order the decoder meets them.
+const PHASE_TOKEN = 0
+const PHASE_LIT_LEN = 1
+const PHASE_LITERALS = 2
+const PHASE_OFFSET_LO = 3
+const PHASE_OFFSET_HI = 4
+const PHASE_MATCH_LEN = 5
+
+impl Lz4Dec
+    // Each setter replaces one field.  A `@value` struct is immutable
+    // outside a `var self` method, so a step builds its answer with these.
+    fn set_phase(var self, v: Int)
+        self.phase = v
+
+    fn set_token(var self, v: Int)
+        self.token = v
+
+    fn set_literals(var self, v: Int)
+        self.literals = v
+
+    fn set_matched(var self, v: Int)
+        self.matched = v
+
+    fn set_offset(var self, v: Int)
+        self.offset = v
+
+    fn set_pending(var self, v: Int)
+        self.pending = v
+
+    fn set_consumed(var self, v: Int)
+        self.consumed = v
+
+    fn set_produced(var self, v: Int)
+        self.produced = v
+
+    fn set_fault(var self, v: Int)
+        self.fault = v
+
+// A step that does nothing: the byte was a header byte.
+fn quiet(d: Lz4Dec) -> Lz4Step
+    Lz4Step { dec: d, action: 0, literal: 0, offset: 0, length: 0 }
+
+// A step that stops the decoder on a fault code.
+fn failed(d: Lz4Dec, code: Int) -> Lz4Step
+    var n = d
+    n.set_fault(code)
+    quiet(n)
+
+// The token byte: the literal length's nibble, which is 15 when
+// continuation bytes follow, and the match length's nibble, which waits
+// for the offset.
+fn token_step(d: Lz4Dec, b: Int) -> Lz4Step
+    var n = d
+    let lit = b >> 4
+    n.set_token(b)
+    n.set_pending(lit)
+    if lit == 15
+        n.set_phase(PHASE_LIT_LEN)
+    else if lit > 0
+        n.set_literals(lit)
+        n.set_phase(PHASE_LITERALS)
+    else
+        n.set_literals(0)
+        n.set_phase(PHASE_OFFSET_LO)
+    quiet(n)
+
+// A literal length continuation byte: 255 asks for another, anything
+// less ends the run.
+fn literal_length_step(n0: Lz4Dec, d: Lz4Dec, b: Int) -> Lz4Step
+    var n = n0
+    let total = d.pending + b
+    n.set_pending(total)
+    if b != 255
+        n.set_literals(total)
+        n.set_phase(PHASE_LITERALS)
+    quiet(n)
+
+// One literal byte, which needs one byte of room.
+fn literal_step(n0: Lz4Dec, d: Lz4Dec, b: Int, room: Int) -> Lz4Step
+    if room < 1
+        failed(n0, fault_output_full())
+    else
+        var n = n0
+        n.set_literals(d.literals - 1)
+        n.set_produced(d.produced + 1)
+        if d.literals == 1
+            n.set_phase(PHASE_OFFSET_LO)
+        Lz4Step { dec: n, action: 1, literal: b, offset: 0, length: 0 }
+
+// The second offset byte completes the distance, which is checked
+// against what the decoder can reach before a match length is read.
+fn offset_step(n0: Lz4Dec, d: Lz4Dec, b: Int, room: Int) -> Lz4Step
+    let off = d.offset | (b << 8)
+    if off == 0
+        failed(n0, fault_zero_offset())
+    else if off > d.produced + d.prefix
+        failed(n0, fault_offset_too_large())
+    else if (d.token & 15) == 15
+        var n = n0
+        n.set_offset(off)
+        n.set_pending(15)
+        n.set_phase(PHASE_MATCH_LEN)
+        quiet(n)
+    else
+        copy_step(n0, d, off, (d.token & 15) + 4, room)
+
+// A match length continuation byte: 255 asks for another, anything less
+// ends the run.
+fn match_length_step(n0: Lz4Dec, d: Lz4Dec, b: Int, room: Int) -> Lz4Step
+    let total = d.pending + b
+    if b == 255
+        var n = n0
+        n.set_pending(total)
+        quiet(n)
+    else
+        copy_step(n0, d, d.offset, total + 4, room)
+
+// Hand the caller a copy, if the buffer has room for all of it.
+fn copy_step(n0: Lz4Dec, d: Lz4Dec, off: Int, length: Int, room: Int) -> Lz4Step
+    if length > room
+        failed(n0, fault_output_full())
+    else
+        var n = n0
+        n.set_produced(d.produced + length)
+        n.set_matched(length)
+        n.set_phase(PHASE_TOKEN)
+        Lz4Step { dec: n, action: 2, literal: 0, offset: off, length: length }

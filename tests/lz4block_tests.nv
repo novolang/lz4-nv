@@ -1,258 +1,227 @@
-// lz4block_tests.nv — the API suite for the block format: the token's
-// two nibbles, the continuation lengths, the end-of-block
-// restrictions, the byte-at-a-time device decoder, and the buffer it
-// cannot overrun.
-//
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lz4-nv.<module>.<fn>`.
-//
-// WHERE THE NUMBERS COME FROM.  The LZ4 block format specification,
-// which is four pages and fixes all of it: a sequence is a token byte
-// whose high nibble is the literal length and whose low nibble is the
-// match length minus four; a nibble of 15 continues into 255-valued
-// bytes; the offset is two little-endian bytes and may not be zero; the
-// minimum match is four; a block ends with at least five literals and
-// no match starts within twelve bytes of the end; and
-// `LZ4_compressBound(n)` is `n + n / 255 + 16`.
-//
-// THE REFERENCE IMPLEMENTATION'S CORPUS IS THE ORACLE the row on the
-// grid names, and it arrives as a generated run beside this file when
-// the bodies land: each of its blocks decoded, and its round trip
-// checked against `lz4` itself.  The blocks assembled below are
-// assembled from the field definitions above, and the suite says so
-// rather than implying a provenance it does not have.
+// lz4block_tests.nv — the block format for a host: decoding blocks
+// written by hand from the format document, the refusals, and the
+// encoder's round trips over varied input.
 
-use std.test
 use std.bytes
-use lz4core
+use std.test
 use lz4block
 use lz4error
 
-// One literal run of fifteen bytes and nothing else: token 0xF0 says
-// fifteen-or-more literals, one continuation byte of 0 makes it exactly
-// fifteen, and the fifteen bytes follow.
-fn literal_block() -> Bytes
-    bytes.from_hex("f0004142434445464748494a4b4c4d4e") ?? bytes.zeros(0)
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
 
-@test
-fn test_a_token_is_two_nibbles_and_the_match_one_is_offset_by_four() [io]
-    test.case("the high nibble is the literal length")
-    test.assert(lz4core.token_literals(0x3A) == 3)
-    test.assert(lz4core.token_literals(0x00) == 0)
-    test.assert(lz4core.token_literals(0xF0) == 15)
+fn noise(n: Int) -> Bytes
+    var b = bytes.zeros(n)
+    var x = 12345
+    for i in 0..n
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        bytes.set_u8(b, i, (x >> 16) & 255)
+    b
 
-    test.case("the low nibble is the match length MINUS four")
-    // Three bytes cost more to encode than the literals they replace,
-    // so a nibble of 0 means a match of 4 and nothing shorter is
-    // representable at all.
-    test.assert(lz4core.min_match() == 4)
-    test.assert(lz4core.token_match(0x30) == 4)
-    test.assert(lz4core.token_match(0x3A) == 14)
-    test.assert(lz4core.token_match(0x0F) == 19)
+fn runs(n: Int) -> Bytes
+    var b = bytes.zeros(n)
+    for i in 0..n
+        bytes.set_u8(b, i, 97 + i / 37 % 5)
+    b
 
-    test.case("a saturated nibble means the length continues")
-    test.assert(lz4core.needs_more_literals(0xF0))
-    test.assert(lz4core.needs_more_literals(0xE0) == false)
-    test.assert(lz4core.needs_more_match(0x0F))
-    test.assert(lz4core.needs_more_match(0x0E) == false)
+fn repeated(unit: Str, times: Int) -> Bytes
+    var parts: [Bytes] = []
+    for _ in 0..times
+        list.push(parts, bytes.from_str(unit))
+    bytes.concat(parts)
 
-    test.case("and the encoder's side agrees with the decoder's")
-    test.assert(lz4core.make_token(3, 14) == 0x3A)
-    test.assert(lz4core.make_token(0, 4) == 0x00)
-    test.assert(lz4core.make_token(20, 30) == 0xFF)
+fn decoded(block: Bytes, capacity: Int) -> Str
+    match lz4block.decompress(block, capacity)
+        Ok(b)  => bytes.to_hex(b)
+        Err(e) => e.message()
 
-    test.case("a match shorter than the minimum is not representable")
-    test.assert(lz4core.make_token(0, 3) == -1)
+fn name_of(r: Result<Bytes, Lz4Fault>) -> Str
+    match r
+        Ok(_)  => "ok"
+        Err(f) => lz4error.fault_name(f)
 
-@test
-fn test_a_continuation_run_costs_a_byte_per_255_and_one_more() [io]
-    test.case("a length that fits the nibble costs no continuation at all")
-    test.assert(lz4core.continuation_bytes(14) == 1)
-
-    test.case("and each further 255 costs one more")
-    // 270 is 15 in the nibble, then 255, then 0 — two bytes, and the
-    // trailing zero is what a caller sizing a buffer forgets.
-    test.assert(lz4core.continuation_bytes(270) == 2)
-    test.assert(lz4core.continuation_bytes(269) == 1)
-    test.assert(lz4core.continuation_bytes(525) == 3)
-
-    test.case("the worst case is the input plus a byte per 255 plus sixteen")
-    test.assert(lz4core.compress_bound(0) == 16)
-    test.assert(lz4core.compress_bound(1024) == 1044)
-    test.assert(lz4block.compress_bound(1024) == lz4core.compress_bound(1024))
-
-@test
-fn test_the_end_of_block_restrictions_are_what_make_the_loop_fast() [io]
-    test.case("every block ends with at least five literals")
-    test.assert(lz4core.last_literals() == 5)
-
-    test.case("and no match starts within twelve bytes of the end")
-    test.assert(lz4core.last_match_distance() == 12)
-
-    test.case("a two-byte offset field is the whole window the format has")
-    test.assert(lz4core.max_offset() == 65535)
-
-@test
-fn test_the_device_decoder_answers_one_action_per_byte() [io]
-    test.case("the three action codes are 0, 1 and 2")
-    test.assert(lz4core.action_none() == 0)
-    test.assert(lz4core.action_literal() == 1)
-    test.assert(lz4core.action_copy() == 2)
-
-    test.case("a fresh decoder has taken nothing and reaches nowhere")
-    let d = lz4core.start()
-    test.assert(lz4core.consumed_by(d) == 0)
-    test.assert(lz4core.produced_by(d) == 0)
-    test.assert(lz4core.reach_of(d) == 0)
-    test.assert(lz4core.fault_of(d) == 0)
-
-    test.case("a token byte is consumed and produces nothing")
-    let s = lz4core.step(d, 0x10, 4096)
-    test.assert(s.action == lz4core.action_none())
-    test.assert(lz4core.consumed_by(s.dec) == 1)
-    test.assert(lz4core.produced_by(s.dec) == 0)
-
-    test.case("and the byte after it is the literal that token promised")
-    let t = lz4core.step(s.dec, 0x41, 4096)
-    test.assert(t.action == lz4core.action_literal())
-    test.assert(t.literal == 0x41)
-    test.assert(lz4core.produced_by(t.dec) == 1)
-
-    test.case("a decoder started after a prefix may reach into it")
-    let p = lz4core.start_after(65536)
-    test.assert(lz4core.reach_of(p) == 65536)
-    test.assert(lz4core.produced_by(p) == 0)
-
-@test
-fn test_the_device_decoder_cannot_be_made_to_overrun_the_caller() [io]
-    test.case("a literal with no room left faults rather than emitting")
-    // The safety property of the whole module: an LZ4 block does not
-    // carry its output size, so a decoder that trusted the block is one
-    // a malformed block can make write past the end of a buffer.
-    let s = lz4core.step(lz4core.start(), 0x10, 0)
-    let t = lz4core.step(s.dec, 0x41, 0)
-    test.assert(t.action == lz4core.action_none())
-    test.assert(lz4core.fault_of(t.dec) == lz4core.fault_output_full())
-
-    test.case("a faulted decoder consumes further bytes and does nothing")
-    let u = lz4core.step(t.dec, 0x42, 4096)
-    test.assert(u.action == lz4core.action_none())
-    test.assert(lz4core.fault_of(u.dec) == lz4core.fault_output_full())
-
-    test.case("the five fault codes are distinct and none of them is zero")
-    test.assert(lz4core.fault_truncated() == 1)
-    test.assert(lz4core.fault_zero_offset() == 2)
-    test.assert(lz4core.fault_offset_too_large() == 3)
-    test.assert(lz4core.fault_output_full() == 4)
-    test.assert(lz4core.fault_bad_block_end() == 5)
-
-    test.case("a block that stopped mid-sequence is truncated, not corrupt")
-    let half = lz4core.step(lz4core.start(), 0x20, 4096)
-    test.assert(lz4core.finish(half.dec) == lz4core.fault_truncated())
-
-    test.case("and a clean block closes at zero")
-    test.assert(lz4core.finish(lz4core.start()) == 0)
-
-@test
-fn test_a_host_block_decodes_into_a_capacity_the_caller_chose() [io]
-    test.case("an empty block produces nothing")
-    match lz4block.decompress(bytes.zeros(0), 1024)
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 0)
-
-    test.case("a literal run produces exactly its literals")
-    match lz4block.decompress(literal_block(), 1024)
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 15)
-
-    test.case("a capacity smaller than the block needs is refused, by number")
-    match lz4block.decompress(literal_block(), 4)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4OutputFull(0, 4))
-
-    test.case("and that refusal is NOT corruption — the block was fine")
-    test.assert(lz4error.is_corrupt(Lz4OutputFull(0, 4)) == false)
-    test.assert(lz4error.is_incomplete(Lz4OutputFull(0, 4)) == false)
-
-    test.case("a prefix is history a match may reach into")
-    match lz4block.decompress_after(bytes.zeros(0), bytes.zeros(64), 1024)
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 0)
-
-@test
-fn test_the_matcher_s_table_is_the_caller_s_memory() [io]
-    test.case("the log is bounded at both ends")
-    match lz4block.table(12)
-        Err(_) => test.assert(false)
+fn table_of(log: Int, depth: Int) -> Lz4Table
+    match lz4block.table(log)
+        Err(_) => lz4block.reset(Lz4Table { log: 10, heads: [], chain: [], depth: 1, seen: 0, window: bytes.zeros(0) })
         Ok(t)  =>
-            test.assert(t.log == 12)
-            test.assert(t.depth == 1)
-            test.assert(t.seen == 0)
-    match lz4block.table(9)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadParameter(9))
-    match lz4block.table(21)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadParameter(21))
+            match lz4block.with_depth(t, depth)
+                Ok(d)  => d
+                Err(_) => t
 
-    test.case("the chain walk is a second, separate knob")
-    match lz4block.table(12)
-        Err(_) => test.assert(false)
-        Ok(t)  =>
-            match lz4block.with_depth(t, 8)
-                Err(_) => test.assert(false)
-                Ok(d)  =>
-                    test.assert(d.depth == 8)
-                    test.assert(d.log == 12)
-            match lz4block.with_depth(t, 0)
-                Ok(_)  => test.assert(false)
-                Err(f) => test.assert(f == Lz4BadParameter(0))
-
-    test.case("resetting is what block independence means on this side")
-    match lz4block.table(12)
-        Err(_) => test.assert(false)
-        Ok(t)  =>
-            test.assert(lz4block.reset(t).seen == 0)
-            test.assert(lz4block.reset(t).log == 12)
-
-    test.case("and compressing answers the table to compress the next block with")
-    match lz4block.table(12)
-        Err(_) => test.assert(false)
-        Ok(t)  =>
-            match lz4block.compress(bytes.zeros(0), t)
-                Err(_) => test.assert(false)
-                Ok(c)  =>
-                    test.assert(bytes.len(c.data) == 0)
-                    test.assert(c.table.log == 12)
-
-    test.case("a block that would not compress can be stored instead")
-    test.assert(bytes.len(lz4block.stored(bytes.zeros(64))) == 64)
+fn packed(src: Bytes, t: Lz4Table) -> Lz4Compressed
+    match lz4block.compress(src, t)
+        Ok(c)  => c
+        Err(_) => Lz4Compressed { data: bytes.zeros(0), table: t }
 
 @test
-fn test_a_fault_names_the_byte_and_says_whether_to_retry() [io]
-    test.case("every fault about a place carries its offset")
-    test.assert(lz4error.offset_of(Lz4ZeroOffset(64)) == 64)
-    test.assert(lz4error.offset_of(Lz4TruncatedStream(9)) == 9)
+fn test_blocks_written_by_hand() [io]
+    test.case("five literals")
+    test.assert_eq_str(decoded(hex("5068656c6c6f"), 5), "68656c6c6f")
+    test.case("the empty block is one zero byte")
+    test.assert_eq_str(decoded(hex("00"), 0), "")
+    test.case("a literal and a run of fourteen copies of it, then five literals")
+    test.assert_eq_str(decoded(hex("1a610100506161616161"), 20), "61616161616161616161616161616161616161" + "61")
+    test.case("a literal run longer than fifteen uses a continuation byte")
+    test.assert_eq_str(decoded(hex("f001") + bytes.from_str("0123456789abcdef"), 16),
+        bytes.to_hex(bytes.from_str("0123456789abcdef")))
 
-    test.case("and the three that are not about a place answer -1")
-    test.assert(lz4error.offset_of(Lz4BadParameter(21)) == -1)
-    test.assert(lz4error.offset_of(Lz4SourceFailed(IoNotFound)) == -1)
+@test
+fn test_a_block_does_not_say_how_big_its_output_is() [io]
+    let block = hex("1a610100506161616161")
+    test.case("a capacity that is exactly enough")
+    test.assert_eq_str(name_of(lz4block.decompress(block, 20)), "ok")
+    test.case("one byte less is Lz4OutputFull, carrying the caller's number")
+    match lz4block.decompress(block, 19)
+        Ok(_)  => test.fail("a block that needs 20 bytes fit in 19")
+        Err(f) =>
+            test.assert_eq_str(lz4error.fault_name(f), "output-full")
+            test.assert_eq_str(f.message(), "at byte 9: the output would exceed its capacity of 19 bytes")
+            test.assert(not lz4error.is_corrupt(f))
+    test.case("a literal that does not fit")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("5068656c6c6f"), 4)), "output-full")
+    test.case("a negative capacity is a parameter fault")
+    match lz4block.decompress(block, -1)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(f.message(), "the parameter -1 is out of range")
 
-    test.case("the name is a stable hyphenated token")
-    test.assert(lz4error.fault_name(Lz4ZeroOffset(0)) == "zero-offset")
-    test.assert(lz4error.fault_name(Lz4OutputFull(0, 4)) == "output-full")
-    test.assert(lz4error.fault_name(Lz4TruncatedStream(0)) == "truncated-stream")
+@test
+fn test_the_output_buffer_grows_to_what_the_block_needs() [io]
+    test.case("a short block that expands a thousand times")
+    match lz4block.compress(repeated("a", 1000), table_of(12, 1))
+        Err(e) => test.fail(e.message())
+        Ok(c)  =>
+            test.assert(bytes.len(c.data) < 30)
+            test.assert_eq_str(decoded(c.data, 1000), bytes.to_hex(repeated("a", 1000)))
+            test.assert_eq_str(name_of(lz4block.decompress(c.data, 999)), "output-full")
 
-    test.case("only two faults say more bytes could help")
-    test.assert(lz4error.is_incomplete(Lz4TruncatedStream(0)))
-    test.assert(lz4error.is_incomplete(Lz4SourceFailed(IoNotFound)))
-    test.assert(lz4error.is_incomplete(Lz4ZeroOffset(0)) == false)
+@test
+fn test_malformed_blocks_are_refused_by_name() [io]
+    test.case("cut inside the literals")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("50616263"), 100)), "truncated-stream")
+    test.case("cut inside the offset")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("106101"), 100)), "truncated-stream")
+    test.case("no bytes at all")
+    test.assert_eq_str(name_of(lz4block.decompress(bytes.zeros(0), 100)), "truncated-stream")
+    test.case("an offset of zero")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("10610000"), 100)), "zero-offset")
+    test.case("an offset beyond the start, with the distance and what was available")
+    match lz4block.decompress(hex("10610900"), 100)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(f.message(), "at byte 3: a match reaches back 9 bytes, only 1 are available")
+    test.case("a block that ends in a match, or in fewer than five literals")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("11610100"), 100)), "bad-block-end")
+    test.assert_eq_str(name_of(lz4block.decompress(hex("1a6101004061616161"), 100)), "bad-block-end")
 
-    test.case("a damaged block is corrupt; a small buffer and a bad tag are not")
-    test.assert(lz4error.is_corrupt(Lz4ZeroOffset(0)))
-    test.assert(lz4error.is_corrupt(Lz4BadBlockEnd(0)))
-    test.assert(lz4error.is_corrupt(Lz4OffsetTooLarge(0, 300, 200)))
-    test.assert(lz4error.is_corrupt(Lz4BadParameter(0)) == false)
+@test
+fn test_a_dictionary_is_the_history_a_match_may_reach_into() [io]
+    let block = hex("0303005061626364" + "65")
+    test.case("a match into a three-byte prefix")
+    match lz4block.decompress_after(block, hex("616263"), 100)
+        Ok(b)  => test.assert_eq_str(bytes.to_hex(b), "61626361626361" + "6162636465")
+        Err(e) => test.fail(e.message())
+    test.case("without the prefix the same block is refused")
+    test.assert_eq_str(name_of(lz4block.decompress(block, 100)), "offset-too-large")
+    test.case("only the last 64 KiB less one byte of a longer prefix is kept")
+    let long = noise(70000)
+    match lz4block.decompress_after(hex("03ffff5061626364") + hex("65"), long, 100)
+        Ok(b)  => test.assert_eq_str(bytes.to_hex(bytes.slice(b, 0, 7)),
+            bytes.to_hex(bytes.slice(long, 70000 - 65535, 70000 - 65535 + 7)))
+        Err(e) => test.fail(e.message())
 
-    test.case("and the message names the reason and the place")
-    test.assert(Lz4ZeroOffset(64).message() != "")
+@test
+fn test_the_table_has_a_range_and_a_depth() [io]
+    test.case("10 through 20 are accepted")
+    for log in [10, 12, 20]
+        match lz4block.table(log)
+            Ok(t)  => test.assert_eq(t.log, log)
+            Err(_) => test.fail("a table of log ${log} was refused")
+    test.case("outside the range")
+    for log in [9, 21, -1]
+        match lz4block.table(log)
+            Ok(_)  => test.fail("a table of log ${log} was accepted")
+            Err(f) => test.assert_eq_str(f.message(), "the parameter ${log} is out of range")
+    test.case("a depth of 1 or more")
+    let t = table_of(12, 8)
+    test.assert_eq(t.depth, 8)
+    match lz4block.with_depth(t, 0)
+        Ok(_)  => test.fail("a depth of 0 was accepted")
+        Err(f) => test.assert_eq_str(lz4error.fault_name(f), "bad-parameter")
+    test.assert_eq(table_of(12, 1).depth, 1)
+
+@test
+fn test_compress_round_trips_varied_input() [io]
+    let inputs = [bytes.zeros(0), bytes.from_str("a"), bytes.from_str("abcdefghijkl"), bytes.from_str("abcdefghijklm"),
+                  repeated("a", 100), repeated("abcd", 50), repeated("abcabcabc", 40) + bytes.from_str("tail"),
+                  noise(300), noise(5000), runs(20000), repeated("the quick brown fox ", 3000)]
+    for log in [10, 12, 16]
+        for depth in [1, 4]
+            for src in inputs
+                test.case("${bytes.len(src)} bytes, table log ${log}, depth ${depth}")
+                let c = packed(src, table_of(log, depth))
+                test.assert(bytes.len(c.data) <= lz4block.compress_bound(bytes.len(src)))
+                test.assert_eq_str(decoded(c.data, bytes.len(src)), bytes.to_hex(src))
+
+@test
+fn test_a_match_farther_back_than_an_offset_can_reach_is_not_taken() [io]
+    let phrase = bytes.from_str("a phrase that occurs twice")
+    let far = phrase + bytes.zeros(66000) + phrase
+    let c = packed(far, table_of(12, 1))
+    test.assert_eq_str(decoded(c.data, bytes.len(far)), bytes.to_hex(far))
+    test.case("the second copy is literals: its 26 bytes are in the block")
+    test.assert(bytes.len(c.data) > 2 * bytes.len(phrase))
+    test.case("a phrase that repeats within reach is taken")
+    let near = phrase + noise(100) + phrase
+    test.assert(bytes.len(packed(near, table_of(12, 1)).data) < bytes.len(near) - 10)
+
+@test
+fn test_the_encoder_keeps_the_end_of_block_rules() [io]
+    test.case("a repeated byte ends with at least five literals")
+    let c = packed(repeated("a", 100), table_of(12, 1))
+    test.assert_eq_str(bytes.to_hex(c.data), "1f6101004b506161616161")
+    test.assert_eq_str(name_of(lz4block.decompress(c.data, 100)), "ok")
+    test.case("deeper chains never make the block larger on this input")
+    let text = repeated("the quick brown fox jumps over the lazy dog. ", 400)
+    let greedy = packed(text, table_of(12, 1))
+    let deep = packed(text, table_of(12, 16))
+    test.assert(bytes.len(deep.data) <= bytes.len(greedy.data))
+
+@test
+fn test_a_table_threaded_forward_links_blocks() [io]
+    let first = repeated("the quick brown fox jumps over the lazy dog. ", 5)
+    let t0 = table_of(12, 4)
+    let a = packed(first, t0)
+    test.assert_eq(a.table.seen, bytes.len(first))
+    test.case("the second block, compressed with the table the first returned, matches into the first")
+    let linked = packed(first, a.table)
+    let alone = packed(first, lz4block.reset(a.table))
+    test.assert(bytes.len(linked.data) < bytes.len(alone.data))
+    test.case("and decodes only with the first block as its dictionary")
+    test.assert_eq_str(name_of(lz4block.decompress(linked.data, 1000)), "offset-too-large")
+    match lz4block.decompress_after(linked.data, first, 1000)
+        Ok(b)  => test.assert_eq_str(bytes.to_hex(b), bytes.to_hex(first))
+        Err(e) => test.fail(e.message())
+    test.case("reset forgets everything")
+    let r = lz4block.reset(linked.table)
+    test.assert_eq(r.seen, 0)
+    test.assert_eq(bytes.len(r.window), 0)
+    test.assert_eq(r.log, 12)
+    test.assert_eq(r.depth, 4)
+    test.case("the window is 64 KiB less one byte at most")
+    let big = packed(noise(70000), t0)
+    test.assert_eq(bytes.len(big.table.window), 65535)
+    test.assert_eq(big.table.seen, 70000)
+
+@test
+fn test_compress_refuses_what_a_block_cannot_hold() [io]
+    match lz4block.compress(bytes.zeros(2147483648), table_of(12, 1))
+        Ok(_)  => test.fail("a 2 GiB input was accepted")
+        Err(f) => test.assert_eq_str(lz4error.fault_name(f), "bad-parameter")
+
+@test
+fn test_stored_is_a_copy_and_the_bound_is_the_cores() [io]
+    let src = bytes.from_str("abc")
+    var s = lz4block.stored(src)
+    bytes.set_u8(s, 0, 0x7a)
+    test.assert_eq_str(bytes.to_str(src), "abc")
+    test.assert_eq_str(bytes.to_str(s), "zbc")
+    test.assert_eq(lz4block.compress_bound(255), 272)

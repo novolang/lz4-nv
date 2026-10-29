@@ -1,12 +1,12 @@
-// lz4read.nv — the load-bearing interface: an LZ4 frame reader that
+// lz4read.nv — the frame reader: a feed-and-drain state machine that
 // performs nothing.
 //
-// THE SHAPE, AND WHY IT IS THIS ONE
+// The shape, and why it is this one
 //
 // `lz4-nv` is a `core` package, so its budget is no effects at all and
 // it may not read a file, a socket or standard input.  A compressed
 // stream is exactly what a caller wants to stream.  Those two facts are
-// reconciled by a FEED-AND-DRAIN STATE MACHINE: the host holds the
+// reconciled by a feed-and-drain state machine: the host holds the
 // stream, hands this package whatever bytes it has, and gets back the
 // content those bytes produced plus a reader to hand the next chunk to.
 // Nothing here reads and nothing here waits.
@@ -15,15 +15,15 @@
 //     let (r2, out) = lz4read.feed(r, chunk)      // as many times as you like
 //     let tail = lz4read.finish(r2)!              // once, at end of stream
 //
-// A chunk may split ANYTHING — the descriptor between FLG and BD, a
+// A chunk may split anything — the descriptor between FLG and BD, a
 // block size field between its second and third byte, a sequence
 // between its token and its offset, the content checksum — and the
 // reader carries whatever it could not finish into the next call.  That
-// is the whole contract, and it is why `feed` returns a NEW reader
+// is the whole contract, and it is why `feed` returns a new reader
 // rather than mutating one: `[mutate]` is a host effect and this
 // package has none.
 //
-// WHY `feed` DOES NOT RETURN A `Result`
+// Why `feed` does not return a `Result`
 //
 // It returns the output the chunk produced and a reader that may have
 // gone bad, and `error` is what asks.  A corrupt block at byte 40,000
@@ -33,22 +33,30 @@
 // and a reader that lost one block has lost the history every later
 // block might match into.
 //
-// BYTES A `feed` RETURNED ARE NOT YET KNOWN TO BE CORRECT when the
+// Bytes a `feed` returned are not yet known to be correct when the
 // frame has a content checksum, because that checksum is after the end
-// mark.  A block checksum, if the frame has one, IS checked as each
+// mark.  A block checksum, if the frame has one, is checked as each
 // block arrives — which is the whole reason to turn one on, and the
 // difference between "this file is damaged" and "block 4,096 of this
 // file is damaged".  Only a successful `finish` says the content as a
 // whole was what was compressed.
 //
-// THE BUFFER IS THE CALLER'S, AND THE FRAME SAYS HOW BIG.  Unlike a
+// The buffer is the caller's, and the frame says how big.  Unlike a
 // bare block, a frame's descriptor declares its maximum block size, so
 // `reader` does not have to guess and does not have to ask: it sizes
 // its working buffer from `Lz4FrameHeader.block_max` when the header
-// arrives.  `with_capacity` is the separate bound on the TOTAL output,
+// arrives.  `with_capacity` is the separate bound on the total output,
 // for a caller decoding input it did not produce — a frame of a few
 // kilobytes can expand to gigabytes, and a reader with no bound will
 // one day be handed one that does.
+
+use std.bytes
+use std.list
+use lz4core
+use lz4error
+use lz4frame
+use lz4block
+use lz4xxh
 
 // A frame reader between chunks.
 //
@@ -64,14 +72,11 @@
 // fn main() [io]
 //     println("${lz4read.total_in(lz4read.reader())}")      // 0
 // ```
-use lz4error
-use lz4frame
-
 pub struct Lz4Reader
-    // Where the machine is: in a magic number, in a descriptor, in a
-    // block size field, in a block, in a block checksum, in the content
-    // checksum, in a skippable frame's content, or done.  An `Int`
-    // rather than an enum so the whole reader stays cheap to copy.
+    // Where the machine is: between frames, at the descriptor, among a
+    // frame's blocks, or in a skippable frame.  An item is read whole,
+    // so there is no state for the middle of one.  An `Int` rather than
+    // an enum so the whole reader stays cheap to copy.
     state: Int
     // The descriptor of the frame being read, or absent between frames.
     frame: ?Lz4FrameHeader
@@ -98,6 +103,13 @@ pub struct Lz4Reader
     dictionary: Bytes
     // The sticky failure, or absent.
     failure: ?Lz4Fault
+    // Bytes fed and not yet consumed: the start of an item whose end has
+    // not arrived.  Held whole until the item can be read.
+    pending: Bytes
+    // The XXH32 of the content of the frame being read.
+    check: Lz4Xxh32
+    // The value of `produced` when the frame being read began.
+    frame_start: Int
 
 // A skippable frame that was passed over.
 //
@@ -134,7 +146,9 @@ pub struct Lz4Skippable
 //         None    => println("ready")                       // this one
 // ```
 pub fn reader() -> Lz4Reader
-    todo("lz4-nv.lz4read.reader")
+    Lz4Reader { state: S_MAGIC, frame: None, frames: 0, skipped: None, window: bytes.zeros(0),
+                consumed: 0, produced: 0, capacity: -1, strict: false, dictionary: bytes.zeros(0),
+                failure: None, pending: bytes.zeros(0), check: lz4xxh.start(0), frame_start: 0 }
 
 // Cap how much content this reader will produce, in total.
 //
@@ -155,7 +169,10 @@ pub fn reader() -> Lz4Reader
 //     println("${lz4read.capacity_of(r)}")                  // 1048576
 // ```
 pub fn with_capacity(r: Lz4Reader, cap: Int) -> Lz4Reader
-    todo("lz4-nv.lz4read.with_capacity")
+    Lz4Reader { state: r.state, frame: r.frame, frames: r.frames, skipped: r.skipped, window: r.window,
+                consumed: r.consumed, produced: r.produced, capacity: (if cap < 0 then -1 else cap),
+                strict: r.strict, dictionary: r.dictionary, failure: r.failure, pending: r.pending,
+                check: r.check, frame_start: r.frame_start }
 
 // The total-output bound in force, or `-1` for unbounded.
 //
@@ -166,7 +183,7 @@ pub fn with_capacity(r: Lz4Reader, cap: Int) -> Lz4Reader
 //     println("${lz4read.capacity_of(lz4read.reader())}")   // -1
 // ```
 pub fn capacity_of(r: Lz4Reader) -> Int
-    todo("lz4-nv.lz4read.capacity_of")
+    r.capacity
 
 // Refuse bytes after the end of the last frame.
 //
@@ -185,7 +202,10 @@ pub fn capacity_of(r: Lz4Reader) -> Int
 //     // 0
 // ```
 pub fn with_strict(r: Lz4Reader) -> Lz4Reader
-    todo("lz4-nv.lz4read.with_strict")
+    Lz4Reader { state: r.state, frame: r.frame, frames: r.frames, skipped: r.skipped, window: r.window,
+                consumed: r.consumed, produced: r.produced, capacity: r.capacity,
+                strict: true, dictionary: r.dictionary, failure: r.failure, pending: r.pending,
+                check: r.check, frame_start: r.frame_start }
 
 // Supply the dictionary a frame may name.
 //
@@ -207,12 +227,17 @@ pub fn with_strict(r: Lz4Reader) -> Lz4Reader
 //     println("${lz4read.total_out(r)}")                    // 0
 // ```
 pub fn with_dictionary(r: Lz4Reader, dict: Bytes) -> Lz4Reader
-    todo("lz4-nv.lz4read.with_dictionary")
+    let n = bytes.len(dict)
+    Lz4Reader { state: r.state, frame: r.frame, frames: r.frames, skipped: r.skipped, window: r.window,
+                consumed: r.consumed, produced: r.produced, capacity: r.capacity,
+                strict: r.strict, failure: r.failure, pending: r.pending,
+                dictionary: (if n > lz4core.max_offset() then bytes.slice(dict, n - lz4core.max_offset(), n) else bytes.clone(dict)),
+                check: r.check, frame_start: r.frame_start }
 
 // Feed the next chunk; get back the reader to feed the chunk after it,
 // and every content byte those bytes produced.
 //
-// An empty chunk is legal and produces nothing — it is NOT an
+// An empty chunk is legal and produces nothing — it is not an
 // end-of-stream signal, because a caller reading a socket gets empty
 // reads for reasons that are not the end.  `finish` is the
 // end-of-stream signal.
@@ -235,7 +260,9 @@ pub fn with_dictionary(r: Lz4Reader, dict: Bytes) -> Lz4Reader
 //     println("${bytes.len(out)}")                          // 0
 // ```
 pub fn feed(r: Lz4Reader, chunk: Bytes) -> (Lz4Reader, Bytes)
-    todo("lz4-nv.lz4read.feed")
+    match r.failure
+        Some(_) => (r, bytes.zeros(0))
+        None    => drain(append(r, chunk))
 
 // End of stream: whatever the last frame released, and the verdict.
 //
@@ -244,17 +271,25 @@ pub fn feed(r: Lz4Reader, chunk: Bytes) -> (Lz4Reader, Bytes)
 // `Lz4BadContentChecksum` and `Lz4ContentSizeMismatch`.  `Err` also for
 // a failure a `feed` recorded earlier, and for the one only the end can
 // find: a stream that stopped mid-frame, which is `Lz4TruncatedStream`.
+// A reader that has finished no frame at all is also `Lz4TruncatedStream`:
+// an empty stream is not an LZ4 stream.
 //
 // ```novo
 // use lz4read
 //
 // fn main() [io]
 //     match lz4read.finish(lz4read.reader())
-//         Ok(_)  => println("complete")                     // this one
-//         Err(_) => println("truncated")
+//         Ok(_)  => println("complete")
+//         Err(_) => println("truncated")                    // this one
 // ```
 pub fn finish(r: Lz4Reader) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4read.finish")
+    match r.failure
+        Some(f) => Err(f)
+        None    =>
+            if r.frames == 0 or r.state != S_MAGIC or bytes.len(r.pending) > 0
+                Err(Lz4TruncatedStream(r.consumed + bytes.len(r.pending)))
+            else
+                Ok(bytes.zeros(0))
 
 // The sticky failure this reader is carrying, or `None`.
 //
@@ -272,7 +307,7 @@ pub fn finish(r: Lz4Reader) -> Result<Bytes, Lz4Fault>
 //         None    => println("fine")                        // this one
 // ```
 pub fn error(r: Lz4Reader) -> ?Lz4Fault
-    todo("lz4-nv.lz4read.error")
+    r.failure
 
 // Whether the reader is between frames, with nothing half-read.
 //
@@ -288,7 +323,7 @@ pub fn error(r: Lz4Reader) -> ?Lz4Fault
 //     println("${lz4read.is_done(lz4read.reader())}")       // true
 // ```
 pub fn is_done(r: Lz4Reader) -> Bool
-    todo("lz4-nv.lz4read.is_done")
+    r.failure == None and r.state == S_MAGIC and bytes.len(r.pending) == 0
 
 // Compressed bytes consumed so far, across every `feed`.
 //
@@ -302,7 +337,7 @@ pub fn is_done(r: Lz4Reader) -> Bool
 //     println("${lz4read.total_in(lz4read.reader())}")      // 0
 // ```
 pub fn total_in(r: Lz4Reader) -> Int
-    todo("lz4-nv.lz4read.total_in")
+    r.consumed + bytes.len(r.pending)
 
 // Content bytes produced so far, across every `feed`.
 //
@@ -313,7 +348,7 @@ pub fn total_in(r: Lz4Reader) -> Int
 //     println("${lz4read.total_out(lz4read.reader())}")     // 0
 // ```
 pub fn total_out(r: Lz4Reader) -> Int
-    todo("lz4-nv.lz4read.total_out")
+    r.produced
 
 // How many frames have been finished, skippable ones included.
 //
@@ -324,7 +359,7 @@ pub fn total_out(r: Lz4Reader) -> Int
 //     println("${lz4read.frames_done(lz4read.reader())}")   // 0
 // ```
 pub fn frames_done(r: Lz4Reader) -> Int
-    todo("lz4-nv.lz4read.frames_done")
+    r.frames
 
 // The descriptor of the frame being read, or `None` between frames.
 //
@@ -342,7 +377,7 @@ pub fn frames_done(r: Lz4Reader) -> Int
 //         None    => println("not yet")                     // this one
 // ```
 pub fn frame_header(r: Lz4Reader) -> ?Lz4FrameHeader
-    todo("lz4-nv.lz4read.frame_header")
+    r.frame
 
 // The last skippable frame this reader passed over, or `None`.
 //
@@ -358,7 +393,7 @@ pub fn frame_header(r: Lz4Reader) -> ?Lz4FrameHeader
 //         None    => println("none yet")                    // this one
 // ```
 pub fn last_skippable(r: Lz4Reader) -> ?Lz4Skippable
-    todo("lz4-nv.lz4read.last_skippable")
+    r.skipped
 
 // Decompress a whole buffer of frames, checks and all.
 //
@@ -366,19 +401,22 @@ pub fn last_skippable(r: Lz4Reader) -> ?Lz4Skippable
 // and wants the bytes.  Unlike the streaming form it returns nothing
 // until the trailer has verified, so its `Ok` means the content is
 // known good — which is what most callers want and why this is the
-// function the README leads with.
+// function the readme leads with.
 //
 // ```novo
 // use lz4read
 // use std.bytes
 //
 // fn main() [io]
-//     match lz4read.decompress(bytes.zeros(0))
+//     match lz4read.decompress(bytes.from_hex("04224d186440a700000000055dcc02") ?? bytes.zeros(0))
 //         Ok(_)  => println("decoded")                      // this one
 //         Err(_) => println("not an LZ4 frame")
 // ```
 pub fn decompress(data: Bytes) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4read.decompress")
+    let fed = feed(reader(), data)
+    match finish(fed.0)
+        Ok(_)  => Ok(fed.1)
+        Err(e) => Err(e)
 
 // The content size a buffer's first frame declares, without decoding
 // it.
@@ -400,14 +438,19 @@ pub fn decompress(data: Bytes) -> Result<Bytes, Lz4Fault>
 //         Err(_) => println("not a frame")                  // this one
 // ```
 pub fn declared_size(data: Bytes) -> Result<Int, Lz4Fault>
-    todo("lz4-nv.lz4read.declared_size")
+    match frame_at(data, 0)
+        Err(e) => Err(e)
+        Ok(at) =>
+            match lz4frame.parse_header(data, at)
+                Ok(h)  => Ok(h.content_size)
+                Err(e) => Err(e)
 
 // Decompress a whole stream, and be charged exactly what the stream
 // costs.
 //
-// THE SECOND LOAD-BEARING SIGNATURE OF THIS PACKAGE.  `S: Read[e]`
+// The second signature to read in this package.  `S: Read[e]`
 // binds the effect parameter of the standard library's `Read` trait and
-// the clause is `[e]`, so the row means "whatever the impl behind `S`
+// the clause is `[e]`, so the effect list means "whatever the impl behind `S`
 // supplies" — the call site substitutes it, a `File` charges its caller
 // `[io]`, an in-memory buffer charges nothing, and this package remains
 // `core` because it has not named an effect of its own (SPEC § 5.6, and
@@ -415,7 +458,7 @@ pub fn declared_size(data: Bytes) -> Result<Int, Lz4Fault>
 //
 // It is the same machine as `feed` and `finish` with the pump written
 // once, here, instead of once per caller.  Use `feed` when the bytes
-// arrive from somewhere this does not fit — a chunked HTTP body, a
+// arrive from somewhere this does not fit — a chunked http body, a
 // frame at a time from a socket — and use this otherwise.
 //
 // A stream failure comes back as `Lz4SourceFailed` carrying the host's
@@ -438,4 +481,280 @@ pub fn declared_size(data: Bytes) -> Result<Int, Lz4Fault>
 //         Err(e) => println(e.message())
 // ```
 pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, Lz4Fault> [e]
-    todo("lz4-nv.lz4read.read_all")
+    var r = reader()
+    var chunks: [Bytes] = []
+    var more = true
+    while more
+        match src.read(READ_SIZE)
+            Err(cause) =>
+                return Err(Lz4SourceFailed(cause))
+            Ok(chunk)  =>
+                if bytes.len(chunk) == 0
+                    more = false
+                else
+                    let fed = feed(r, chunk)
+                    r = fed.0
+                    list.push(chunks, bytes.clone(fed.1))
+                    more = r.failure == None
+    match finish(r)
+        Ok(_)  => Ok(bytes.concat(chunks))
+        Err(e) => Err(e)
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// Where the machine is: between frames, in a frame's blocks, or in a
+// skippable frame.  The descriptor is read whole, so there is no state
+// for the middle of one.
+const S_MAGIC = 0
+const S_HEADER = 1
+const S_BLOCK = 2
+const S_SKIP = 3
+
+// The bytes a `read_all` asks its stream for at a time.
+const READ_SIZE = 65536
+
+// One turn of the machine: the reader after it, the content it
+// released, and whether it consumed anything.
+struct Lz4Turn
+    r: Lz4Reader
+    out: Bytes
+    moved: Bool
+
+fn like(r: Lz4Reader, state: Int, frame: ?Lz4FrameHeader, frames: Int, window: Bytes, consumed: Int,
+        produced: Int, pending: Bytes, check: Lz4Xxh32, frame_start: Int) -> Lz4Reader
+    Lz4Reader { state: state, frame: frame, frames: frames, skipped: r.skipped, window: window,
+                consumed: consumed, produced: produced, capacity: r.capacity, strict: r.strict,
+                dictionary: r.dictionary, failure: r.failure, pending: pending,
+                check: check, frame_start: frame_start }
+
+// The reader with `chunk` added to what it holds.
+fn append(r: Lz4Reader, chunk: Bytes) -> Lz4Reader
+    like(r, r.state, r.frame, r.frames, r.window, r.consumed, r.produced, r.pending + chunk,
+         r.check, r.frame_start)
+
+// A turn that stops the reader on `f`.
+fn fail(r: Lz4Reader, f: Lz4Fault) -> Lz4Turn
+    Lz4Turn { r: Lz4Reader { state: r.state, frame: r.frame, frames: r.frames, skipped: r.skipped,
+                             window: r.window, consumed: r.consumed, produced: r.produced,
+                             capacity: r.capacity, strict: r.strict, dictionary: r.dictionary,
+                             failure: Some(f), pending: r.pending, check: r.check,
+                             frame_start: r.frame_start },
+              out: bytes.zeros(0), moved: false }
+
+// A turn that waits for more bytes.
+fn wait(r: Lz4Reader) -> Lz4Turn
+    Lz4Turn { r: r, out: bytes.zeros(0), moved: false }
+
+// Run turns until the machine waits or fails, collecting the content.
+fn drain(r0: Lz4Reader) -> (Lz4Reader, Bytes)
+    var r = r0
+    var parts: [Bytes] = []
+    var go = true
+    while go
+        let t = turn(r)
+        r = t.r
+        list.push(parts, bytes.clone(t.out))
+        go = t.moved
+    (r, bytes.concat(parts))
+
+// The next item the machine can read from what it holds.
+fn turn(r: Lz4Reader) -> Lz4Turn
+    if bytes.len(r.pending) == 0
+        wait(r)
+    else if r.state == S_MAGIC
+        magic_turn(r)
+    else if r.state == S_HEADER
+        header_turn(r)
+    else if r.state == S_BLOCK
+        block_turn(r)
+    else
+        skip_turn(r)
+
+// The four bytes that start a frame decide which kind it is.
+fn magic_turn(r: Lz4Reader) -> Lz4Turn
+    if r.strict and r.frames > 0
+        fail(r, Lz4TrailingBytes(r.consumed))
+    else if bytes.len(r.pending) < 4
+        wait(r)
+    else
+        let m = bytes.u32_le_at(r.pending, 0) ?? 0
+        match lz4frame.frame_kind(m)
+            Some(Lz4StandardFrame)  =>
+                Lz4Turn { r: like(r, S_HEADER, r.frame, r.frames, r.window, r.consumed, r.produced,
+                                  r.pending, r.check, r.frame_start),
+                                  out: bytes.zeros(0), moved: true }
+            Some(Lz4SkippableFrame) =>
+                Lz4Turn { r: like(r, S_SKIP, r.frame, r.frames, r.window, r.consumed, r.produced,
+                                  r.pending, r.check, r.frame_start),
+                                  out: bytes.zeros(0), moved: true }
+            Some(Lz4LegacyFrame)    => fail(r, Lz4LegacyUnsupported(r.consumed))
+            None                    => fail(r, Lz4BadMagic(r.consumed))
+
+// The descriptor, read whole.
+fn header_turn(r: Lz4Reader) -> Lz4Turn
+    let have = bytes.len(r.pending)
+    let length = if have < 6
+        7
+    else
+        lz4frame.header_length(bytes.byte_at(r.pending, 4) ?? 0)
+    if have < 6 or length > 0 and have < length
+        wait(r)
+    else
+        match lz4frame.parse_header(r.pending, 0)
+            Err(e) => fail(r, rebase(e, r.consumed))
+            Ok(h)  =>
+                if h.dictionary_id != 0 and bytes.len(r.dictionary) == 0
+                    fail(r, Lz4DictionaryMissing(r.consumed + h.header_bytes, h.dictionary_id))
+                else
+                    Lz4Turn { r: like(r, S_BLOCK, Some(h), r.frames, r.dictionary,
+                                      r.consumed + h.header_bytes, r.produced,
+                                      bytes.slice(r.pending, h.header_bytes, have),
+                                      lz4xxh.start(0), r.produced),
+                              out: bytes.zeros(0), moved: true }
+
+// A block size field and the block it announces, or the end mark and
+// the trailer.
+fn block_turn(r: Lz4Reader) -> Lz4Turn
+    let h = r.frame ?? lz4frame.default_header()
+    if bytes.len(r.pending) < 4
+        wait(r)
+    else
+        let field = bytes.u32_le_at(r.pending, 0) ?? 0
+        if lz4frame.is_end_mark(field)
+            end_turn(r, h)
+        else
+            data_turn(r, h, lz4frame.block_size_of(field))
+
+// The end mark, then the content checksum if the descriptor asked for
+// one.  The declared size and the checksum are checked here.
+fn end_turn(r: Lz4Reader, h: Lz4FrameHeader) -> Lz4Turn
+    let need = 4 + (if h.content_checksum then lz4frame.content_checksum_bytes() else 0)
+    let made = r.produced - r.frame_start
+    let found = bytes.u32_le_at(r.pending, 4) ?? 0
+    let computed = lz4xxh.finish(r.check)
+    if bytes.len(r.pending) < need
+        wait(r)
+    else if h.content_size >= 0 and h.content_size != made
+        fail(r, Lz4ContentSizeMismatch(r.consumed, h.content_size, made))
+    else if h.content_checksum and found != computed
+        fail(r, Lz4BadContentChecksum(r.consumed + 4, found, computed))
+    else
+        Lz4Turn { r: like(r, S_MAGIC, None, r.frames + 1, bytes.zeros(0), r.consumed + need, r.produced,
+                          bytes.slice(r.pending, need, bytes.len(r.pending)), lz4xxh.start(0), r.frame_start),
+                  out: bytes.zeros(0), moved: true }
+
+// One data block, checked and decoded.
+fn data_turn(r: Lz4Reader, h: Lz4FrameHeader, bs: Lz4BlockSize) -> Lz4Turn
+    let allowed = lz4frame.max_size_bytes(h.block_max)
+    let total = 4 + bs.size + (if h.block_checksum then lz4frame.block_checksum_bytes() else 0)
+    if bs.size > allowed
+        fail(r, Lz4BlockTooLarge(r.consumed, bs.size, allowed))
+    else if bytes.len(r.pending) < total
+        wait(r)
+    else
+        let body = bytes.slice(r.pending, 4, 4 + bs.size)
+        let found = bytes.u32_le_at(r.pending, 4 + bs.size) ?? 0
+        let computed = lz4xxh.hash(body)
+        if h.block_checksum and found != computed
+            fail(r, Lz4BadBlockChecksum(r.consumed + 4 + bs.size, found, computed))
+        else
+            release(r, h, bs, body, total)
+
+// Decode `body` and hand its content on.
+fn release(r: Lz4Reader, h: Lz4FrameHeader, bs: Lz4BlockSize, body: Bytes, total: Int) -> Lz4Turn
+    let allowed = lz4frame.max_size_bytes(h.block_max)
+    let left = r.capacity - r.produced
+    let bounded = r.capacity >= 0 and left < allowed
+    let room = if bounded
+        left
+    else
+        allowed
+    let prefix = if h.block_independent
+        r.dictionary
+    else
+        r.window
+    let decoded = if bs.uncompressed
+        fit(body, room)
+    else
+        lz4block.decompress_after(body, prefix, room)
+    match decoded
+        Err(f)  => fail(r, rebase(f, r.consumed + 4))
+        Ok(out) =>
+            Lz4Turn { r: like(r, S_BLOCK, r.frame, r.frames, next_window(r, h, out),
+                              r.consumed + total, r.produced + bytes.len(out),
+                              bytes.slice(r.pending, total, bytes.len(r.pending)),
+                              (if h.content_checksum then lz4xxh.feed(r.check, out) else r.check),
+                              r.frame_start),
+                      out: out, moved: true }
+
+// A stored block is its own content, if it fits.
+fn fit(body: Bytes, room: Int) -> Result<Bytes, Lz4Fault>
+    if bytes.len(body) > room
+        Err(Lz4OutputFull(0, room))
+    else
+        Ok(bytes.clone(body))
+
+// The history the next block may match into: the dictionary alone for
+// independent blocks, and the last 64 KiB of output after it for linked
+// ones.
+fn next_window(r: Lz4Reader, h: Lz4FrameHeader, out: Bytes) -> Bytes
+    if h.block_independent
+        bytes.clone(r.window)
+    else
+        let all = r.window + out
+        let n = bytes.len(all)
+        if n > lz4core.max_offset()
+            bytes.slice(all, n - lz4core.max_offset(), n)
+        else
+            all
+
+// A skippable frame: magic, size, and that many bytes to keep.
+fn skip_turn(r: Lz4Reader) -> Lz4Turn
+    if bytes.len(r.pending) < 8
+        wait(r)
+    else
+        let m = bytes.u32_le_at(r.pending, 0) ?? 0
+        let total = lz4frame.skippable_length(bytes.u32_le_at(r.pending, 4) ?? 0)
+        if bytes.len(r.pending) < total
+            wait(r)
+        else
+            Lz4Turn { r: Lz4Reader { state: S_MAGIC, frame: None, frames: r.frames + 1,
+                                     skipped: Some(Lz4Skippable { tag: lz4frame.skippable_tag(m),
+                                                                  content: bytes.slice(r.pending, 8, total) }),
+                                     window: r.window, consumed: r.consumed + total, produced: r.produced,
+                                     capacity: r.capacity, strict: r.strict, dictionary: r.dictionary,
+                                     failure: r.failure,
+                                     pending: bytes.slice(r.pending, total, bytes.len(r.pending)),
+                                     check: r.check, frame_start: r.frame_start },
+                      out: bytes.zeros(0), moved: true }
+
+// The same fault with its offset moved by `by`, for a fault found at an
+// offset inside an item.  A block that stops short inside a block the
+// frame sized is damaged, not unfinished.
+fn rebase(f: Lz4Fault, by: Int) -> Lz4Fault
+    match f
+        Lz4BadVersion(o, v)           => Lz4BadVersion(o + by, v)
+        Lz4ReservedBitSet(o)          => Lz4ReservedBitSet(o + by)
+        Lz4BadHeaderChecksum(o, a, b) => Lz4BadHeaderChecksum(o + by, a, b)
+        Lz4BadBlockMaxSize(o, c)      => Lz4BadBlockMaxSize(o + by, c)
+        Lz4ZeroOffset(o)              => Lz4ZeroOffset(o + by)
+        Lz4OffsetTooLarge(o, d, a)    => Lz4OffsetTooLarge(o + by, d, a)
+        Lz4OutputFull(o, c)           => Lz4OutputFull(o + by, c)
+        Lz4BadBlockEnd(o)             => Lz4BadBlockEnd(o + by)
+        Lz4TruncatedStream(o)         => Lz4BadBlockEnd(o + by)
+        // cov: skip — the faults a descriptor or a block can raise are all named above
+        _                             => f
+
+// The offset of the first standard frame in `data`, passing over
+// skippable ones.
+fn frame_at(data: Bytes, from: Int) -> Result<Int, Lz4Fault>
+    if bytes.len(data) - from < 4
+        Err(Lz4TruncatedStream(bytes.len(data)))
+    else
+        let m = bytes.u32_le_at(data, from) ?? 0
+        match lz4frame.frame_kind(m)
+            Some(Lz4StandardFrame)  => Ok(from)
+            Some(Lz4SkippableFrame) =>
+                frame_at(data, from + lz4frame.skippable_length(bytes.u32_le_at(data, from + 4) ?? 0))
+            Some(Lz4LegacyFrame)    => Err(Lz4LegacyUnsupported(from))
+            None                    => Err(Lz4BadMagic(from))

@@ -1,22 +1,22 @@
 // lz4write.nv — the frame writer: content in, frame bytes out, into a
 // buffer the caller sized.
 //
-// THE MIRROR OF `lz4read`.  The host pushes content in and takes frame
+// The mirror of `lz4read`.  The host pushes content in and takes frame
 // bytes out, and the writer is a value that is threaded forward.  The
 // matcher table is the largest thing in it, and it is the caller's —
 // `lz4block.table` is where the size is chosen and the trade is
 // explained.
 //
-// WHAT IS BEING PROMISED, AND WHAT IS NOT.  One greedy hash-chain match
+// What is being promised, and what is not.  One greedy hash-chain match
 // finder; no lazy matching, no optimal parsing.  Blocks are the
 // descriptor's maximum size or the content, whichever is smaller; no
 // content-aware splitting.  A block that did not compress is stored,
 // which is what makes `frame_bound` a real bound rather than an
 // estimate.  Any frame this writes a reference decoder reads; whether
-// it is the smallest such frame is a different question and the README
+// it is the smallest such frame is a different question and the readme
 // answers it honestly.
 //
-// THE DESCRIPTOR IS DECIDED ONCE, BEFORE THE FIRST BYTE.  Every option
+// The descriptor is decided once, before the first byte.  Every option
 // in it — the block maximum, block independence, the two checksums, a
 // declared content size, a dictionary identifier — has to be written
 // into the header before any content has been seen, so it is a
@@ -25,13 +25,14 @@
 // functions on a writer would be a lie: by the time one could be
 // called, the header is already in the caller's hands.
 //
-// BLOCK INDEPENDENCE IS THE CHOICE WITH A COST ON BOTH SIDES.  Clear,
+// Block independence is the choice with a cost on both sides.  Clear,
 // and each block matches into the 64 KiB before it: a few percent
 // better, and the frame cannot be decoded from the middle or in
 // parallel.  Set, and each block stands alone.  A caller writing a log
 // that something will seek into wants it set; a caller writing a
 // tarball wants it clear.
 
+use std.bytes
 use lz4frame
 use lz4block
 use lz4error
@@ -51,7 +52,7 @@ use lz4xxh
 pub struct Lz4Writer
     // The descriptor this frame was opened with, unchanged.
     frame: Lz4FrameHeader
-    // Where the machine is: before the header, mid-block, done.
+    // Where the machine is: 0 before the header has been written, 1 after.
     state: Int
     // Content accepted but not yet packed into a block.
     pending: Bytes
@@ -83,7 +84,11 @@ pub struct Lz4Writer
 //         Err(_) => println("bad table size")               // this one
 // ```
 pub fn writer(h: Lz4FrameHeader, table_log: Int) -> Result<Lz4Writer, Lz4Fault>
-    todo("lz4-nv.lz4write.writer")
+    match lz4block.table(table_log)
+        Err(e) => Err(e)
+        Ok(t)  =>
+            Ok(Lz4Writer { frame: h, state: 0, pending: bytes.zeros(0), table: t,
+                           check: lz4xxh.start(0), taken: 0, written: 0 })
 
 // Push content in; get back the writer and whatever frame bytes are
 // finished.
@@ -94,7 +99,7 @@ pub fn writer(h: Lz4FrameHeader, table_log: Int) -> Result<Lz4Writer, Lz4Fault>
 // and output length.
 //
 // A block that compressed to more than it started as is written
-// STORED, with the top bit of its size field set.  That is not a
+// stored, with the top bit of its size field set.  That is not a
 // failure — it is the format's answer for incompressible data, and it
 // is what makes `frame_bound` a bound rather than a hope.
 //
@@ -111,7 +116,23 @@ pub fn writer(h: Lz4FrameHeader, table_log: Int) -> Result<Lz4Writer, Lz4Fault>
 //             println("${bytes.len(out) >= 0}")             // true
 // ```
 pub fn push(w: Lz4Writer, chunk: Bytes) -> (Lz4Writer, Bytes)
-    todo("lz4-nv.lz4write.push")
+    var out = bytes.zeros(0)
+    var st = w.state
+    if st == 0
+        out = header_bytes(w.frame)
+        st = 1
+    var pending = w.pending + chunk
+    var table = w.table
+    let size = lz4frame.max_size_bytes(w.frame.block_max)
+    while bytes.len(pending) >= size
+        let packed = pack_block(bytes.slice(pending, 0, size), w.frame, table)
+        out = out + packed.data
+        table = packed.table
+        pending = bytes.slice(pending, size, bytes.len(pending))
+    (Lz4Writer { frame: w.frame, state: st, pending: pending, table: table,
+                 check: (if w.frame.content_checksum then lz4xxh.feed(w.check, chunk) else w.check),
+                 taken: w.taken + bytes.len(chunk), written: w.written + bytes.len(out) },
+                 out)
 
 // Close the frame: the last block, the end mark, and the content
 // checksum if the descriptor asked for one.
@@ -134,7 +155,19 @@ pub fn push(w: Lz4Writer, chunk: Bytes) -> (Lz4Writer, Bytes)
 //                 Err(_) => println("declared size not met")
 // ```
 pub fn close(w: Lz4Writer) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4write.close")
+    let declared = w.frame.content_size
+    if declared >= 0 and declared != w.taken
+        Err(Lz4ContentSizeMismatch(w.written, declared, w.taken))
+    else
+        var out = bytes.zeros(0)
+        if w.state == 0
+            out = header_bytes(w.frame)
+        if bytes.len(w.pending) > 0
+            out = out + pack_block(w.pending, w.frame, w.table).data
+        out = out + bytes.u32_le(0)
+        if w.frame.content_checksum
+            out = out + bytes.u32_le(lz4xxh.finish(w.check))
+        Ok(out)
 
 // Content bytes taken so far.
 //
@@ -148,7 +181,7 @@ pub fn close(w: Lz4Writer) -> Result<Bytes, Lz4Fault>
 //         Err(_) => println("bad table size")
 // ```
 pub fn taken(w: Lz4Writer) -> Int
-    todo("lz4-nv.lz4write.taken")
+    w.taken
 
 // Content bytes accepted but not yet packed into a block.
 //
@@ -162,7 +195,7 @@ pub fn taken(w: Lz4Writer) -> Int
 //         Err(_) => println("bad table size")
 // ```
 pub fn pending(w: Lz4Writer) -> Int
-    todo("lz4-nv.lz4write.pending")
+    bytes.len(w.pending)
 
 // Compress a whole buffer into a whole frame.
 //
@@ -180,7 +213,13 @@ pub fn pending(w: Lz4Writer) -> Int
 //         Err(_) => println("refused")
 // ```
 pub fn compress(data: Bytes, h: Lz4FrameHeader) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4write.compress")
+    let sized = Lz4FrameHeader { block_max: h.block_max, block_independent: h.block_independent,
+                                 block_checksum: h.block_checksum, content_checksum: h.content_checksum,
+                                 content_size: bytes.len(data), dictionary_id: h.dictionary_id,
+                                 header_bytes: h.header_bytes }
+    let pushed = push(writer(sized, 12)!, data)
+    let tail = close(pushed.0)!
+    Ok(pushed.1 + tail)
 
 // The largest frame `n` content bytes can produce under this
 // descriptor.
@@ -204,7 +243,14 @@ pub fn compress(data: Bytes, h: Lz4FrameHeader) -> Result<Bytes, Lz4Fault>
 //     // true
 // ```
 pub fn frame_bound(n: Int, h: Lz4FrameHeader) -> Int
-    todo("lz4-nv.lz4write.frame_bound")
+    let size = lz4frame.max_size_bytes(h.block_max)
+    let count = if n <= 0
+        0
+    else
+        (n + size - 1) / size
+    let per_block = 4 + (if h.block_checksum then 4 else 0)
+    let header = 4 + 2 + 8 + (if h.dictionary_id != 0 then 4 else 0) + 1
+    header + count * per_block + (if n > 0 then n else 0) + 4 + (if h.content_checksum then 4 else 0)
 
 // A skippable frame carrying arbitrary bytes.
 //
@@ -225,4 +271,44 @@ pub fn frame_bound(n: Int, h: Lz4FrameHeader) -> Int
 //         Err(_) => println("bad tag")
 // ```
 pub fn skippable_frame(tag: Int, content: Bytes) -> Result<Bytes, Lz4Fault>
-    todo("lz4-nv.lz4write.skippable_frame")
+    if tag < 0 or tag > 15
+        Err(Lz4BadParameter(tag))
+    else
+        Ok(bytes.u32_le(lz4frame.skippable_magic_base() + tag) + bytes.u32_le(bytes.len(content)) + content)
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The magic, the descriptor and its checksum, as `parse_header` reads
+// them.
+fn header_bytes(h: Lz4FrameHeader) -> Bytes
+    var desc = bytes.u8(lz4frame.flg_of(h)) + bytes.u8(lz4frame.bd_of(h))
+    if h.content_size >= 0
+        desc = desc + bytes.u64_le(h.content_size)
+    if h.dictionary_id != 0
+        desc = desc + bytes.u32_le(h.dictionary_id)
+    bytes.u32_le(lz4frame.magic()) + desc + bytes.u8(lz4xxh.header_byte(lz4xxh.hash(desc)))
+
+// One block as it goes on the wire: its size field, the bytes, and the
+// block checksum when the descriptor asked for one.  A block that did
+// not shrink is stored.  The answer's table is the one for the next
+// block, reset first when the blocks are independent.
+fn pack_block(chunk: Bytes, h: Lz4FrameHeader, t: Lz4Table) -> Lz4Compressed
+    let ready = if h.block_independent
+        lz4block.reset(t)
+    else
+        t
+    let done = match lz4block.compress(chunk, ready)
+        Ok(c)  => c
+        // cov: skip — `compress` refuses only an input past 2 GiB, and a block holds at most 4 MiB
+        Err(_) => Lz4Compressed { data: lz4block.stored(chunk), table: ready }
+    let stored = bytes.len(done.data) >= bytes.len(chunk)
+    let body = if stored
+        lz4block.stored(chunk)
+    else
+        done.data
+    let field = lz4frame.block_size_field(bytes.len(body), stored)
+    let tail = if h.block_checksum
+        bytes.u32_le(lz4xxh.hash(body))
+    else
+        bytes.zeros(0)
+    Lz4Compressed { data: bytes.u32_le(field) + body + tail, table: done.table }

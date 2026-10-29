@@ -1,7 +1,7 @@
 // lz4frame.nv — the frame format: the three magics, the descriptor and
 // its two flag bytes, the block size field, the end mark.
 //
-// A BLOCK IS NOT A FILE.  The block format is a compression algorithm
+// A block is not a file.  The block format is a compression algorithm
 // and nothing else: no magic, no length, no checksum, no way to know
 // where it ends or how big its output will be.  The frame format is the
 // container that makes a block into something a person can put on a
@@ -10,7 +10,7 @@
 // fed to a frame reader is `Lz4BadMagic` and a frame fed to
 // `lz4block.decompress` decodes the magic as a token.
 //
-// THE DESCRIPTOR IS TWO FLAG BYTES AND THREE OPTIONAL FIELDS.  FLG says
+// The descriptor is two flag bytes and three optional fields.  FLG says
 // the version and which options are on; BD says how big a block may
 // get; then an optional eight-byte content size, an optional four-byte
 // dictionary identifier, and one byte of header checksum.  Seven bytes
@@ -18,7 +18,7 @@
 // reads which from FLG and BD alone — which is what a feed-and-drain
 // reader needs before it knows how many bytes to wait for.
 //
-// BLOCK INDEPENDENCE IS THE FLAG THAT COSTS SOMETHING.  With it clear,
+// Block independence is the flag that costs something.  With it clear,
 // each block may match into the 64 KiB before it, which compresses
 // better and means a reader must decode every block in order and cannot
 // start in the middle.  With it set, each block stands alone, which
@@ -26,8 +26,12 @@
 // The format makes it a bit; this package makes it a field and says
 // what it costs.
 //
-// EVERY NUMBER HERE IS LITTLE-ENDIAN, which is why `0x184D2204` appears
+// Every number here is little-endian, which is why `0x184D2204` appears
 // on disk as `04 22 4D 18`.
+
+use std.bytes
+use lz4error
+use lz4xxh
 
 // Which of the three kinds a magic number begins.
 //
@@ -35,10 +39,8 @@
 // use lz4frame
 //
 // fn main() [io]
-//     println("${lz4frame.kind_name(Lz4StandardFrame)}")    // lz4
+//     println("${lz4frame.kind_name(Lz4StandardFrame)}")    // standard
 // ```
-use lz4error
-
 pub enum Lz4FrameKind
     // Magic `0x184D2204`: a descriptor, blocks, an end mark and
     // optional checksums.  What `lz4` writes and what `.lz4` means.
@@ -64,7 +66,10 @@ pub enum Lz4FrameKind
 //     println("${lz4frame.kind_name(Lz4LegacyFrame)}")      // legacy
 // ```
 pub fn kind_name(k: Lz4FrameKind) -> Str
-    todo("lz4-nv.lz4frame.kind_name")
+    match k
+        Lz4StandardFrame  => "standard"
+        Lz4SkippableFrame => "skippable"
+        Lz4LegacyFrame    => "legacy"
 
 // The LZ4 frame magic, `0x184D2204`.
 //
@@ -75,7 +80,7 @@ pub fn kind_name(k: Lz4FrameKind) -> Str
 //     println("${lz4frame.magic()}")                        // 407708164
 // ```
 pub fn magic() -> Int
-    todo("lz4-nv.lz4frame.magic")
+    0x184D2204
 
 // The base of the sixteen skippable magics, `0x184D2A50`.
 //
@@ -90,7 +95,7 @@ pub fn magic() -> Int
 //     println("${lz4frame.skippable_magic_base()}")         // 407710288
 // ```
 pub fn skippable_magic_base() -> Int
-    todo("lz4-nv.lz4frame.skippable_magic_base")
+    0x184D2A50
 
 // The legacy frame magic, `0x184C2102`.
 //
@@ -101,7 +106,7 @@ pub fn skippable_magic_base() -> Int
 //     println("${lz4frame.legacy_magic()}")                 // 407642370
 // ```
 pub fn legacy_magic() -> Int
-    todo("lz4-nv.lz4frame.legacy_magic")
+    0x184C2102
 
 // The frame version this package speaks: 1.
 //
@@ -115,7 +120,7 @@ pub fn legacy_magic() -> Int
 //     println("${lz4frame.version()}")                      // 1
 // ```
 pub fn version() -> Int
-    todo("lz4-nv.lz4frame.version")
+    1
 
 // Which kind a magic number begins, or `None` for none of them.
 //
@@ -130,7 +135,14 @@ pub fn version() -> Int
 //         None    => println("not LZ4")
 // ```
 pub fn frame_kind(magic_le: Int) -> ?Lz4FrameKind
-    todo("lz4-nv.lz4frame.frame_kind")
+    if magic_le == 0x184D2204
+        Some(Lz4StandardFrame)
+    else if (magic_le & 0xFFFFFFF0) == 0x184D2A50
+        Some(Lz4SkippableFrame)
+    else if magic_le == 0x184C2102
+        Some(Lz4LegacyFrame)
+    else
+        None
 
 // The four-bit tag in a skippable frame's magic, `0 ..= 15`.
 //
@@ -145,7 +157,10 @@ pub fn frame_kind(magic_le: Int) -> ?Lz4FrameKind
 //     println("${lz4frame.skippable_tag(407710302)}")       // 14
 // ```
 pub fn skippable_tag(magic_le: Int) -> Int
-    todo("lz4-nv.lz4frame.skippable_tag")
+    if (magic_le & 0xFFFFFFF0) == 0x184D2A50
+        magic_le & 0xF
+    else
+        -1
 
 // How big a block may get, as BD's three-bit code names it.
 //
@@ -180,7 +195,11 @@ pub enum Lz4BlockMaxSize
 //     println("${lz4frame.max_size_bytes(Lz4Max4M)}")       // 4194304
 // ```
 pub fn max_size_bytes(m: Lz4BlockMaxSize) -> Int
-    todo("lz4-nv.lz4frame.max_size_bytes")
+    match m
+        Lz4Max64K  => 65536
+        Lz4Max256K => 262144
+        Lz4Max1M   => 1048576
+        Lz4Max4M   => 4194304
 
 // The three-bit code BD stores for a maximum size: 4, 5, 6 or 7.
 //
@@ -191,7 +210,11 @@ pub fn max_size_bytes(m: Lz4BlockMaxSize) -> Int
 //     println("${lz4frame.max_size_code(Lz4Max64K)}")       // 4
 // ```
 pub fn max_size_code(m: Lz4BlockMaxSize) -> Int
-    todo("lz4-nv.lz4frame.max_size_code")
+    match m
+        Lz4Max64K  => 4
+        Lz4Max256K => 5
+        Lz4Max1M   => 6
+        Lz4Max4M   => 7
 
 // The maximum size a code names, or `None` for a reserved one.
 //
@@ -204,7 +227,16 @@ pub fn max_size_code(m: Lz4BlockMaxSize) -> Int
 //         None    => println("reserved")                    // this one
 // ```
 pub fn max_size_of(code: Int) -> ?Lz4BlockMaxSize
-    todo("lz4-nv.lz4frame.max_size_of")
+    if code == 4
+        Some(Lz4Max64K)
+    else if code == 5
+        Some(Lz4Max256K)
+    else if code == 6
+        Some(Lz4Max1M)
+    else if code == 7
+        Some(Lz4Max4M)
+    else
+        None
 
 // A parsed frame descriptor.
 //
@@ -253,11 +285,13 @@ pub struct Lz4FrameHeader
 //     println("${lz4frame.default_header().content_checksum}")      // true
 // ```
 pub fn default_header() -> Lz4FrameHeader
-    todo("lz4-nv.lz4frame.default_header")
+    Lz4FrameHeader { block_max: Lz4Max64K, block_independent: true, block_checksum: false,
+                     content_checksum: true, content_size: -1, dictionary_id: 0,
+                     header_bytes: 7 }
 
 // How many bytes the header occupies, from its two flag bytes alone.
 //
-// **The function a streaming reader cannot do without.**  The
+// The function a streaming reader cannot do without.  The
 // descriptor is between three and fifteen bytes after the magic and
 // FLG says which, so a reader holding only the first six bytes of a
 // frame asks this how many more to wait for.  Counted from the first
@@ -274,7 +308,10 @@ pub fn default_header() -> Lz4FrameHeader
 //     println("${lz4frame.header_length(96)}")              // 7
 // ```
 pub fn header_length(flg: Int) -> Int
-    todo("lz4-nv.lz4frame.header_length")
+    if (flg >> 6) != version() or (flg & 2) != 0
+        -1
+    else
+        7 + (if (flg & 8) != 0 then 8 else 0) + (if (flg & 1) != 0 then 4 else 0)
 
 // Parse a frame descriptor out of bytes that contain a whole one.
 //
@@ -297,7 +334,15 @@ pub fn header_length(flg: Int) -> Int
 //         Err(_) => println("not LZ4")                      // this one
 // ```
 pub fn parse_header(src: Bytes, at: Int) -> Result<Lz4FrameHeader, Lz4Fault>
-    todo("lz4-nv.lz4frame.parse_header")
+    let have = bytes.len(src) - at
+    if at < 0 or have < 4
+        Err(Lz4TruncatedStream(bytes.len(src)))
+    else if (bytes.u32_le_at(src, at) ?? 0) != magic()
+        Err(Lz4BadMagic(at))
+    else if have < 6
+        Err(Lz4TruncatedStream(bytes.len(src)))
+    else
+        parse_descriptor(src, at, bytes.byte_at(src, at + 4) ?? 0, bytes.byte_at(src, at + 5) ?? 0)
 
 // The FLG byte a header would be written with.
 //
@@ -312,7 +357,27 @@ pub fn parse_header(src: Bytes, at: Int) -> Result<Lz4FrameHeader, Lz4Fault>
 //     println("${lz4frame.flg_of(lz4frame.default_header())}")      // 100
 // ```
 pub fn flg_of(h: Lz4FrameHeader) -> Int
-    todo("lz4-nv.lz4frame.flg_of")
+    let independent = if h.block_independent
+        32
+    else
+        0
+    let block_check = if h.block_checksum
+        16
+    else
+        0
+    let sized = if h.content_size >= 0
+        8
+    else
+        0
+    let content_check = if h.content_checksum
+        4
+    else
+        0
+    let dictionary = if h.dictionary_id != 0
+        1
+    else
+        0
+    (version() << 6) | independent | block_check | sized | content_check | dictionary
 
 // The BD byte a header would be written with.
 //
@@ -323,11 +388,11 @@ pub fn flg_of(h: Lz4FrameHeader) -> Int
 //     println("${lz4frame.bd_of(lz4frame.default_header())}")       // 64
 // ```
 pub fn bd_of(h: Lz4FrameHeader) -> Int
-    todo("lz4-nv.lz4frame.bd_of")
+    max_size_code(h.block_max) << 4
 
 // A block's four-byte size field, decoded.
 //
-// The top bit is not part of the size: it says the block is STORED, and
+// The top bit is not part of the size: it says the block is stored, and
 // a reader that masked it into the length would ask for two gigabytes.
 //
 // ```novo
@@ -340,13 +405,13 @@ pub fn bd_of(h: Lz4FrameHeader) -> Int
 pub struct Lz4BlockSize
     // How many bytes the block occupies on the wire.
     size: Int
-    // Whether those bytes ARE the data, uncompressed.  Bit 31 of the
+    // Whether those bytes are the data, uncompressed.  Bit 31 of the
     // field.
     uncompressed: Bool
 
 // Decode a block's four-byte size field.
 //
-// A field of zero is the END MARK rather than an empty block, which is
+// A field of zero is the end mark rather than an empty block, which is
 // why `is_end_mark` exists: a reader that treated it as a block of no
 // bytes would loop.
 //
@@ -357,7 +422,7 @@ pub struct Lz4BlockSize
 //     println("${lz4frame.block_size_of(100).size}")        // 100
 // ```
 pub fn block_size_of(field: Int) -> Lz4BlockSize
-    todo("lz4-nv.lz4frame.block_size_of")
+    Lz4BlockSize { size: field & 0x7FFFFFFF, uncompressed: (field & 0x80000000) != 0 }
 
 // The four-byte size field a block would be written with.
 //
@@ -368,7 +433,7 @@ pub fn block_size_of(field: Int) -> Lz4BlockSize
 //     println("${lz4frame.block_size_field(100, true)}")    // 2147483748
 // ```
 pub fn block_size_field(size: Int, uncompressed: Bool) -> Int
-    todo("lz4-nv.lz4frame.block_size_field")
+    (size & 0x7FFFFFFF) | (if uncompressed then 0x80000000 else 0)
 
 // Whether a block size field is the end mark: four zero bytes.
 //
@@ -379,12 +444,12 @@ pub fn block_size_field(size: Int, uncompressed: Bool) -> Int
 //     println("${lz4frame.is_end_mark(0)}")                 // true
 // ```
 pub fn is_end_mark(field: Int) -> Bool
-    todo("lz4-nv.lz4frame.is_end_mark")
+    field == 0
 
 // The bytes a block checksum occupies when the descriptor asked for
 // one: 4.
 //
-// Over the block AS STORED — compressed if it is compressed — which is
+// Over the block as stored — compressed if it is compressed — which is
 // the distinction that makes it a different check from the content
 // checksum and a different fault when it fails.
 //
@@ -395,12 +460,12 @@ pub fn is_end_mark(field: Int) -> Bool
 //     println("${lz4frame.block_checksum_bytes()}")         // 4
 // ```
 pub fn block_checksum_bytes() -> Int
-    todo("lz4-nv.lz4frame.block_checksum_bytes")
+    4
 
 // The bytes a content checksum occupies when the descriptor asked for
 // one: 4.
 //
-// Over the whole DECOMPRESSED content, after the end mark.
+// Over the whole decompressed content, after the end mark.
 //
 // ```novo
 // use lz4frame
@@ -409,7 +474,7 @@ pub fn block_checksum_bytes() -> Int
 //     println("${lz4frame.content_checksum_bytes()}")       // 4
 // ```
 pub fn content_checksum_bytes() -> Int
-    todo("lz4-nv.lz4frame.content_checksum_bytes")
+    4
 
 // The length of a skippable frame, magic and size field included.
 //
@@ -425,4 +490,47 @@ pub fn content_checksum_bytes() -> Int
 //     println("${lz4frame.skippable_length(24)}")           // 32
 // ```
 pub fn skippable_length(size_field: Int) -> Int
-    todo("lz4-nv.lz4frame.skippable_length")
+    size_field + 8
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The descriptor's two flag bytes, checked in the order the format
+// lists them: the version, the reserved bits, the block size code.
+fn parse_descriptor(src: Bytes, at: Int, flg: Int, bd: Int) -> Result<Lz4FrameHeader, Lz4Fault>
+    let found_version = flg >> 6
+    let code = (bd >> 4) & 7
+    if found_version != version()
+        Err(Lz4BadVersion(at + 4, found_version))
+    else if (flg & 2) != 0
+        Err(Lz4ReservedBitSet(at + 4))
+    else if (bd & 0x8F) != 0
+        Err(Lz4ReservedBitSet(at + 5))
+    else
+        match max_size_of(code)
+            None    => Err(Lz4BadBlockMaxSize(at + 5, code))
+            Some(m) => parse_optional_fields(src, at, flg, m)
+
+// The optional content size and dictionary identifier, then the header
+// checksum over everything from FLG up to it.
+fn parse_optional_fields(src: Bytes, at: Int, flg: Int,
+                         m: Lz4BlockMaxSize) -> Result<Lz4FrameHeader, Lz4Fault>
+    let hl = header_length(flg)
+    if bytes.len(src) - at < hl
+        Err(Lz4TruncatedStream(bytes.len(src)))
+    else
+        let found = bytes.byte_at(src, at + hl - 1) ?? 0
+        let computed = lz4xxh.header_byte(lz4xxh.hash(bytes.slice(src, at + 4, at + hl - 1)))
+        if found != computed
+            Err(Lz4BadHeaderChecksum(at + hl - 1, found, computed))
+        else
+            let sized = (flg & 8) != 0
+            let declared = bytes.u64_le_at(src, at + 6) ?? 0
+            let id_at = at + 6 + (if sized then 8 else 0)
+            Ok(Lz4FrameHeader {
+                block_max: m,
+                block_independent: (flg & 32) != 0,
+                block_checksum: (flg & 16) != 0,
+                content_checksum: (flg & 4) != 0,
+                content_size: (if not sized then -1 else (if declared < 0 then 9223372036854775807 else declared)),
+                dictionary_id: (if (flg & 1) != 0 then bytes.u32_le_at(src, id_at) ?? 0 else 0),
+                header_bytes: hl })

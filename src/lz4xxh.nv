@@ -1,30 +1,27 @@
-// lz4xxh.nv — XXH32, because every checksum in the LZ4 frame format is
-// one and nothing on this registry publishes the algorithm yet.
+// lz4xxh.nv — XXH32, the hash behind every checksum in the LZ4 frame
+// format.
 //
-// WHY IT IS A MODULE HERE AND NOT A DEPENDENCY
+// Why it is a module of this package and not a dependency: there is no
+// XXH package on the registry.  crc-nv publishes CRC-32 and its
+// relatives, which are a different family with a different purpose:
+// a CRC detects burst errors on a wire, and XXH32 is a non-cryptographic
+// hash chosen for throughput.  The algorithm is spelled `Lz4Xxh32` and
+// `lz4xxh` so that it can sit in one program beside another package's
+// XXH64.
 //
-// Searched the registry before writing it: there is no xxhash package.
-// crc-nv publishes CRC-32 and its relatives, which are a different
-// family with a different purpose — a CRC detects burst errors on a
-// wire, and XXH32 is a non-cryptographic *hash* chosen for throughput.
-// So the algorithm lives here, spelled `Lz4Xxh32` and `lz4xxh`, and the
-// package's report asks for an `xxhash-nv` row on the grid: zstd-nv
-// needs XXH64 for exactly the same reason, and two copies of one
-// algorithm family on one registry is a duplication with a fix.
+// The frame uses it three times, and they are three different checks:
 //
-// THE FRAME USES IT THREE TIMES, AND THEY ARE THREE DIFFERENT CHECKS:
-//
-//   the HEADER checksum   one byte, the second byte of the XXH32 of
+//   the header checksum   one byte, the second byte of the XXH32 of
 //                         the descriptor's own bytes.  Catches a
 //                         mistyped or truncated header before a decoder
 //                         sizes anything from it.
-//   a BLOCK checksum      four bytes after each block, over the block
-//                         AS STORED — compressed if it is compressed.
+//   a block checksum      four bytes after each block, over the block
+//                         as stored — compressed if it is compressed.
 //                         Lets a reader find the damaged block in a
 //                         long file rather than only knowing the file
 //                         is wrong.
-//   the CONTENT checksum  four bytes at the end, over the whole
-//                         DECOMPRESSED content.  A different promise:
+//   the content checksum  four bytes at the end, over the whole
+//                         decompressed content.  A different promise:
 //                         the blocks were intact and what they produced
 //                         was still not what was compressed.
 //
@@ -32,11 +29,14 @@
 // get a mismatch on a perfectly good file, so each has its own fault in
 // `lz4error` rather than one "checksum" variant.
 //
-// XXH32 IS NOT A CHECKSUM IN THE CRC SENSE.  It detects accidental
+// XXH32 is not a checksum in the CRC sense.  It detects accidental
 // corruption very well and is not cryptographic: an adversary who can
 // choose the bytes can produce a collision.  These are integrity checks
 // against a failing disk or a truncated download, and the format's
 // specification says exactly that much.
+
+use std.bytes
+use std.int
 
 // A running XXH32 between chunks.
 //
@@ -79,7 +79,8 @@ pub struct Lz4Xxh32
 //     println("${lz4xxh.start(0).seed}")                    // 0
 // ```
 pub fn start(seed: Int) -> Lz4Xxh32
-    todo("lz4-nv.lz4xxh.start")
+    Lz4Xxh32 { v1: mask(seed + PRIME1 + PRIME2), v2: mask(seed + PRIME2), v3: mask(seed),
+               v4: mask(seed - PRIME1), tail: bytes.zeros(0), total: 0, seed: seed }
 
 // Fold a chunk in; get back the state to fold the next one into.
 //
@@ -98,7 +99,21 @@ pub fn start(seed: Int) -> Lz4Xxh32
 //     println("${h.total}")                                 // 3
 // ```
 pub fn feed(h: Lz4Xxh32, chunk: Bytes) -> Lz4Xxh32
-    todo("lz4-nv.lz4xxh.feed")
+    let data = h.tail + chunk
+    let n = bytes.len(data)
+    let stripes = n / STRIPE
+    var v1 = h.v1
+    var v2 = h.v2
+    var v3 = h.v3
+    var v4 = h.v4
+    for i in 0..stripes
+        let o = i * STRIPE
+        v1 = lane(v1, word_at(data, o))
+        v2 = lane(v2, word_at(data, o + 4))
+        v3 = lane(v3, word_at(data, o + 8))
+        v4 = lane(v4, word_at(data, o + 12))
+    Lz4Xxh32 { v1: v1, v2: v2, v3: v3, v4: v4, tail: bytes.slice(data, stripes * STRIPE, n),
+               total: h.total + bytes.len(chunk), seed: h.seed }
 
 // Close the hash and answer the 32-bit value.
 //
@@ -113,7 +128,21 @@ pub fn feed(h: Lz4Xxh32, chunk: Bytes) -> Lz4Xxh32
 //     println("${lz4xxh.finish(lz4xxh.start(0))}")          // 46947589
 // ```
 pub fn finish(h: Lz4Xxh32) -> Int
-    todo("lz4-nv.lz4xxh.finish")
+    var acc = mask(h.seed + PRIME5)
+    if h.total >= STRIPE
+        acc = mask(rotl(h.v1, 1) + rotl(h.v2, 7) + rotl(h.v3, 12) + rotl(h.v4, 18))
+    acc = mask(acc + h.total)
+    let n = bytes.len(h.tail)
+    var i = 0
+    while i + 4 <= n
+        acc = mul(rotl(mask(acc + mul(word_at(h.tail, i), PRIME3)), 17), PRIME4)
+        i = i + 4
+    while i < n
+        acc = mul(rotl(mask(acc + mul(bytes.byte_at(h.tail, i) ?? 0, PRIME5)), 11), PRIME1)
+        i = i + 1
+    acc = mul(acc ^ (acc >>> 15), PRIME2)
+    acc = mul(acc ^ (acc >>> 13), PRIME3)
+    acc ^ (acc >>> 16)
 
 // The whole hash of a whole buffer, seed 0.
 //
@@ -127,12 +156,12 @@ pub fn finish(h: Lz4Xxh32) -> Int
 //     println("${lz4xxh.hash(bytes.zeros(0))}")             // 46947589
 // ```
 pub fn hash(data: Bytes) -> Int
-    todo("lz4-nv.lz4xxh.hash")
+    finish(feed(start(0), data))
 
 // The one byte the frame descriptor's HC field carries.
 //
-// **The step everybody gets wrong**: it is not the low byte of the
-// hash and not the high one — it is the SECOND byte,
+// The step everybody gets wrong: it is not the low byte of the
+// hash and not the high one — it is the second byte,
 // `(hash >> 8) & 0xFF`, of the XXH32 over the descriptor's bytes from
 // FLG up to but not including HC itself.  A reader who took the low
 // byte gets a mismatch on every valid frame.
@@ -144,7 +173,7 @@ pub fn hash(data: Bytes) -> Int
 //     println("${lz4xxh.header_byte(46947589)}")            // 93
 // ```
 pub fn header_byte(h: Int) -> Int
-    todo("lz4-nv.lz4xxh.header_byte")
+    (h >> 8) & 0xFF
 
 // A 32-bit hash printed as the unsigned decimal `xxhsum` prints.
 //
@@ -160,7 +189,7 @@ pub fn header_byte(h: Int) -> Int
 //     println(lz4xxh.as_unsigned_text(46947589))            // 46947589
 // ```
 pub fn as_unsigned_text(h: Int) -> Str
-    todo("lz4-nv.lz4xxh.as_unsigned_text")
+    "${h & 0xFFFFFFFF}"
 
 // The number of bytes in one XXH32 stripe: 16.
 //
@@ -175,4 +204,39 @@ pub fn as_unsigned_text(h: Int) -> Str
 //     println("${lz4xxh.stripe_bytes()}")                   // 16
 // ```
 pub fn stripe_bytes() -> Int
-    todo("lz4-nv.lz4xxh.stripe_bytes")
+    STRIPE
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The five primes of the algorithm (the XXH32 specification, section
+// "Constants").
+const PRIME1 = 2654435761
+const PRIME2 = 2246822519
+const PRIME3 = 3266489917
+const PRIME4 = 668265263
+const PRIME5 = 374761393
+
+// The stripe: four 32-bit lanes.
+const STRIPE = 16
+
+// Reduce to the 32-bit pattern a word carries.
+fn mask(x: Int) -> Int
+    x & 0xFFFFFFFF
+
+// Rotate a 32-bit word left by `n`, 1 ..= 31.
+fn rotl(x: Int, n: Int) -> Int
+    mask((x << n) | (x >>> (32 - n)))
+
+// The product of two 32-bit words modulo 2^32.  The full product does
+// not fit an `Int`, so the multiplication wraps and only the low half is
+// kept.
+fn mul(a: Int, b: Int) -> Int
+    mask(int.wrapping_mul(a, b))
+
+// One lane step: add the input times PRIME2, rotate by 13, times PRIME1.
+fn lane(acc: Int, input: Int) -> Int
+    mul(rotl(mask(acc + mul(input, PRIME2)), 13), PRIME1)
+
+// The little-endian 32-bit word at `off`.
+fn word_at(b: Bytes, off: Int) -> Int
+    bytes.u32_le_at(b, off) ?? 0

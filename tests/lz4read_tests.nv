@@ -1,0 +1,316 @@
+// lz4read_tests.nv — the feed-and-drain frame reader: whole frames, a
+// stream split at every byte, and every way a frame can be wrong.
+//
+// The frames are built by vectors/lz4ref.py from the format documents;
+// 04224d186440a700000000055dcc02 is the empty frame the `lz4` tool
+// writes.  generated_vectors_tests.nv holds the larger ones.
+
+use std.bytes
+use std.test
+use lz4read
+use lz4frame
+use lz4error
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn empty_frame() -> Str
+    "04224d186440a700000000055dcc02"
+
+// "hello hello hello hello world" under the default descriptor.
+fn hello() -> Str
+    "04224d186440a70f0000006e68656c6c6f20060050776f726c6400000000e5fc6ad1"
+
+fn hello_text() -> Str
+    "hello hello hello hello world"
+
+// The same, with a block checksum.
+fn hello_checked() -> Str
+    "04224d187440bd0f0000006e68656c6c6f20060050776f726c64788ee6e400000000e5fc6ad1"
+
+// A block whose body is `body`, no content checksum, from the reference encoder's header.
+fn with_body(body: Str) -> Str
+    "04224d1860408204000000" + body + "00000000"
+
+fn outcome(r: Result<Bytes, Lz4Fault>) -> Str
+    match r
+        Ok(b)  => bytes.to_str(b)
+        Err(f) => f.message()
+
+// Feed `data` in pieces of `step` bytes and answer the text plus the verdict.
+fn pieces(data: Bytes, step: Int) -> Str
+    var r = lz4read.reader()
+    var text = ""
+    var at = 0
+    while at < bytes.len(data)
+        let end = if at + step < bytes.len(data)
+            at + step
+        else
+            bytes.len(data)
+        let fed = lz4read.feed(r, bytes.slice(data, at, end))
+        r = fed.0
+        text = text + bytes.to_str(fed.1)
+        at = end
+    match lz4read.finish(r)
+        Ok(_)  => text
+        Err(f) => text + "|" + f.message()
+
+@test
+fn test_a_whole_frame_in_one_buffer() [io]
+    test.assert_eq_str(outcome(lz4read.decompress(hex(hello()))), hello_text())
+    test.assert_eq_str(outcome(lz4read.decompress(hex(hello_checked()))), hello_text())
+    test.case("the reference tool's empty frame")
+    test.assert_eq_str(outcome(lz4read.decompress(hex(empty_frame()))), "")
+
+@test
+fn test_a_chunk_may_split_anything() [io]
+    for step in [1, 2, 3, 5, 7, 11, 100]
+        test.case("pieces of ${step} bytes")
+        test.assert_eq_str(pieces(hex(hello()), step), hello_text())
+        test.assert_eq_str(pieces(hex(hello_checked()), step), hello_text())
+        test.assert_eq_str(pieces(hex(empty_frame()), step), "")
+
+@test
+fn test_an_empty_chunk_is_not_the_end() [io]
+    let fed = lz4read.feed(lz4read.reader(), bytes.zeros(0))
+    test.assert_eq(bytes.len(fed.1), 0)
+    test.assert(lz4read.is_done(fed.0))
+    test.assert(lz4read.error(fed.0) == None)
+    test.case("a reader with no frame at all has not read a stream")
+    test.assert_eq_str(outcome(lz4read.finish(fed.0)), "at byte 0: the stream ends inside a frame")
+
+@test
+fn test_the_accessors_follow_the_stream() [io]
+    var r = lz4read.reader()
+    test.assert(lz4read.is_done(r))
+    test.assert_eq(lz4read.total_in(r), 0)
+    test.assert_eq(lz4read.frames_done(r), 0)
+    test.assert(lz4read.frame_header(r) == None)
+    test.assert(lz4read.last_skippable(r) == None)
+    test.assert_eq(lz4read.capacity_of(r), -1)
+    test.case("after the descriptor, before the end")
+    let data = hex(hello())
+    let first = lz4read.feed(r, bytes.slice(data, 0, 27))
+    r = first.0
+    test.assert(not lz4read.is_done(r))
+    test.assert_eq(lz4read.total_in(r), 27)
+    match lz4read.frame_header(r)
+        Some(h) => test.assert_eq(lz4frame.max_size_code(h.block_max), 4)
+        None    => test.fail("the descriptor had arrived")
+    test.assert_eq(lz4read.total_out(r), 29)
+    test.assert_eq_str(bytes.to_str(first.1), hello_text())
+    test.case("after the trailer")
+    let second = lz4read.feed(r, bytes.slice(data, 27, bytes.len(data)))
+    r = second.0
+    test.assert(lz4read.is_done(r))
+    test.assert_eq(lz4read.total_in(r), bytes.len(data))
+    test.assert_eq(lz4read.total_out(r), 29)
+    test.assert_eq(lz4read.frames_done(r), 1)
+    test.assert(lz4read.frame_header(r) == None)
+    test.assert_eq(bytes.len(second.1), 0)
+
+@test
+fn test_concatenated_frames_are_read_in_turn() [io]
+    let both = hex(hello()) + hex(empty_frame()) + hex(hello_checked())
+    test.assert_eq_str(outcome(lz4read.decompress(both)), hello_text() + hello_text())
+    let r = lz4read.feed(lz4read.reader(), both).0
+    test.assert_eq(lz4read.frames_done(r), 3)
+
+@test
+fn test_a_skippable_frame_is_passed_over_and_kept() [io]
+    let sk = hex("532a4d1803000000616263")
+    let r = lz4read.feed(lz4read.reader(), sk + hex(hello()))
+    test.assert_eq_str(bytes.to_str(r.1), hello_text())
+    match lz4read.last_skippable(r.0)
+        Some(s) =>
+            test.assert_eq(s.tag, 3)
+            test.assert_eq_str(bytes.to_str(s.content), "abc")
+        None    => test.fail("the skippable frame was dropped")
+    test.assert_eq(lz4read.frames_done(r.0), 2)
+    test.case("a skippable frame alone is a stream")
+    test.assert_eq_str(outcome(lz4read.decompress(sk)), "")
+    test.case("split inside it")
+    test.assert_eq_str(pieces(sk + hex(hello()), 1), hello_text())
+
+@test
+fn test_bytes_after_the_last_frame_are_a_frame_unless_strict() [io]
+    let junk = hex(hello()) + hex("78797a7b")
+    test.assert_eq_str(outcome(lz4read.decompress(junk)),
+        "at byte 34: not an LZ4 frame: the magic number is none of the three the format defines")
+    test.case("strict refuses any byte after a frame")
+    let strict = lz4read.with_strict(lz4read.reader())
+    let fed = lz4read.feed(strict, hex(hello()) + hex("78"))
+    match lz4read.error(fed.0)
+        Some(f) => test.assert_eq_str(f.message(), "at byte 34: bytes follow the last frame")
+        None    => test.fail("a trailing byte was accepted")
+    test.case("strict accepts exactly one frame")
+    test.assert_eq_str(bytes.to_str(lz4read.feed(strict, hex(hello())).1), hello_text())
+    test.assert_eq_str(outcome(lz4read.finish(lz4read.feed(strict, hex(hello())).0)), "")
+
+@test
+fn test_faults_in_the_descriptor() [io]
+    test.assert_eq_str(outcome(lz4read.decompress(hex("05224d186440a7"))),
+        "at byte 0: not an LZ4 frame: the magic number is none of the three the format defines")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d182440ad"))),
+        "at byte 4: unsupported frame version 0, want 1")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d18644000"))),
+        "at byte 6: the frame descriptor checksum is 0, computed 167")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d18664077"))),
+                       "at byte 4: a reserved bit is set in the frame descriptor")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d18643013"))),
+                       "at byte 5: the block maximum size code 3 is reserved, want 4 to 7")
+    test.case("a legacy frame is named, then refused")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("02214c18"))),
+        "at byte 0: the legacy frame format is not supported")
+    test.case("a dictionary the caller did not supply")
+    let dict = "04224d18654007000000860300008061626300000000ff53d132"
+    test.assert_eq_str(outcome(lz4read.decompress(hex(dict))),
+        "at byte 11: the frame needs dictionary 7, which was not supplied")
+    test.case("the dictionary supplied")
+    let have = lz4read.with_dictionary(lz4read.reader(), bytes.from_str("some dictionary"))
+    let fed = lz4read.feed(have, hex(dict))
+    test.assert_eq_str(bytes.to_str(fed.1), "abc")
+    test.assert(lz4read.error(fed.0) == None)
+
+@test
+fn test_faults_in_the_blocks() [io]
+    test.case("a block checksum that does not match")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d187440bd0f0000006f68656c6c6f20060050776f726c64788ee6e400000000e5fc6ad1"))),
+                       "at byte 26: the block checksum is 3840315000, computed 85782780")
+    test.case("a block larger than the descriptor allows")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d1860408201000180"))),
+        "at byte 7: a block of 65537 bytes exceeds the 65536 the frame allows")
+    test.case("damage inside a block is reported at its place in the stream")
+    test.assert_eq_str(outcome(lz4read.decompress(hex(with_body("10610900")))),
+        "at byte 14: a match reaches back 9 bytes, only 1 are available")
+    test.assert_eq_str(outcome(lz4read.decompress(hex(with_body("10610000")))), "at byte 14: a match offset of zero")
+    test.assert_eq_str(outcome(lz4read.decompress(hex(with_body("11610100")))),
+        "at byte 15: the block breaks the end-of-block rules")
+    test.case("a block that stops short is damaged, not unfinished")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d1860408203000000106101" + "00000000"))),
+        "at byte 14: the block breaks the end-of-block rules")
+
+@test
+fn test_faults_in_the_trailer() [io]
+    test.case("a content checksum that does not match")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d186440a70f0000006e68656c6c6f20060050776f726c6400000000e5fc6ad0"))),
+                       "at byte 30: the content checksum is 3496672485, computed 3513449701")
+    test.case("a declared size the content does not match")
+    test.assert_eq_str(outcome(lz4read.decompress(hex("04224d186c4005000000000000002c0f0000006e68656c6c6f20060050776f726c6400000000e5fc6ad1"))),
+                       "at byte 34: the frame declares 5 content bytes and produced 29")
+
+@test
+fn test_a_stream_that_stops_is_truncated() [io]
+    let data = hex(hello())
+    for n in [1, 4, 6, 8, 12, 20, 33]
+        test.case("${n} of ${bytes.len(data)} bytes")
+        test.assert_eq_str(outcome(lz4read.finish(lz4read.feed(lz4read.reader(), bytes.slice(data, 0, n)).0)),
+                           "at byte ${n}: the stream ends inside a frame")
+
+@test
+fn test_a_failed_reader_stays_failed_and_keeps_what_it_produced() [io]
+    let bad = hex(with_body("10610900"))
+    let fed = lz4read.feed(lz4read.reader(), bad)
+    test.assert(lz4read.error(fed.0) != None)
+    test.assert(not lz4read.is_done(fed.0))
+    test.case("feeding again produces nothing and changes nothing")
+    let again = lz4read.feed(fed.0, hex(hello()))
+    test.assert_eq(bytes.len(again.1), 0)
+    test.assert(lz4read.error(again.0) != None)
+    test.assert_eq_str(outcome(lz4read.finish(again.0)),
+        "at byte 14: a match reaches back 9 bytes, only 1 are available")
+    test.case("the bytes before the damage were returned")
+    let two = hex(hello()) + hex(with_body("10610900"))
+    let r = lz4read.feed(lz4read.reader(), two)
+    test.assert_eq_str(bytes.to_str(r.1), hello_text())
+    test.assert(lz4read.error(r.0) != None)
+
+@test
+fn test_the_total_output_can_be_bounded() [io]
+    test.assert_eq(lz4read.capacity_of(lz4read.with_capacity(lz4read.reader(), 100)), 100)
+    test.assert_eq(lz4read.capacity_of(lz4read.with_capacity(lz4read.reader(), -5)), -1)
+    test.case("a compressed block that would exceed it")
+    let small = lz4read.with_capacity(lz4read.reader(), 20)
+    let fed = lz4read.feed(small, hex(hello()))
+    match lz4read.error(fed.0)
+        Some(f) => test.assert_eq_str(f.message(), "at byte 19: the output would exceed its capacity of 20 bytes")
+        None    => test.fail("29 bytes fit in a bound of 20")
+    test.assert_eq(bytes.len(fed.1), 0)
+    test.case("a stored block that would exceed it")
+    var stored = ""
+    for i in 0..100
+        stored = stored + bytes.to_hex(bytes.u8((i * 37 + 11) % 256))
+    let frame = "04224d186440a7640000" + "80" + stored + "00000000" + "90e3e8ed"
+    let bounded = lz4read.feed(lz4read.with_capacity(lz4read.reader(), 50), hex(frame))
+    match lz4read.error(bounded.0)
+        Some(f) => test.assert_eq_str(lz4error.fault_name(f), "output-full")
+        None    => test.fail("100 bytes fit in a bound of 50")
+    test.case("exactly the bound is fine")
+    let exact = lz4read.feed(lz4read.with_capacity(lz4read.reader(), 29), hex(hello()))
+    test.assert(lz4read.error(exact.0) == None)
+    test.assert_eq(bytes.len(exact.1), 29)
+    test.case("a stored block within the bound")
+    let wide = lz4read.feed(lz4read.with_capacity(lz4read.reader(), 100), hex(frame))
+    test.assert(lz4read.error(wide.0) == None)
+    test.assert_eq(bytes.len(wide.1), 100)
+
+@test
+fn test_a_declared_size_is_read_without_decoding() [io]
+    test.assert_eq(ok_or(lz4read.declared_size(hex("04224d186c40393000000000000053")), -9), 12345)
+    test.assert_eq(ok_or(lz4read.declared_size(hex(hello())), -9), -1)
+    test.case("a skippable frame in front is passed over")
+    test.assert_eq(ok_or(lz4read.declared_size(hex("532a4d1803000000616263") + hex("04224d186c40393000000000000053")),
+        -9),
+    12345)
+    test.case("bytes that are not a frame")
+    test.assert_eq_str(outcome_of_size(lz4read.declared_size(hex("78797a7b"))),
+        "at byte 0: not an LZ4 frame: the magic number is none of the three the format defines")
+    test.assert_eq_str(outcome_of_size(lz4read.declared_size(hex("02214c18"))),
+        "at byte 0: the legacy frame format is not supported")
+    test.assert_eq_str(outcome_of_size(lz4read.declared_size(hex("04224d"))),
+        "at byte 3: the stream ends inside a frame")
+    test.assert_eq_str(outcome_of_size(lz4read.declared_size(hex("04224d1824"))),
+        "at byte 5: the stream ends inside a frame")
+
+fn ok_or(r: Result<Int, Lz4Fault>, d: Int) -> Int
+    match r
+        Ok(n)  => n
+        Err(_) => d
+
+fn outcome_of_size(r: Result<Int, Lz4Fault>) -> Str
+    match r
+        Ok(n)  => "ok ${n}"
+        Err(f) => f.message()
+
+// A source that gives its bytes a few at a time.
+@test
+fn test_read_all_pumps_a_stream() [io]
+    let frame = hex(hello())
+    let src = Buffer.from_bytes(bytes.to_byte_list(frame))
+    test.assert_eq_str(outcome(lz4read.read_all(src)), hello_text())
+    src.drop()
+    test.case("a stream that is a frame short")
+    let cut = Buffer.from_bytes(bytes.to_byte_list(bytes.slice(frame, 0, 20)))
+    test.assert_eq_str(outcome(lz4read.read_all(cut)), "at byte 20: the stream ends inside a frame")
+    cut.drop()
+    test.case("a stream with a damaged frame stops at the damage")
+    let bad = Buffer.from_bytes(bytes.to_byte_list(hex(with_body("10610900"))))
+    test.assert_eq_str(outcome(lz4read.read_all(bad)),
+        "at byte 14: a match reaches back 9 bytes, only 1 are available")
+    bad.drop()
+
+struct Dead
+    reason: Int
+
+impl Read[] for Dead
+    fn read(self, n: Int) -> Result<Bytes, IoError>
+        Err(IoTimedOut)
+
+@test
+fn test_a_stream_failure_keeps_its_own_error() [io]
+    match lz4read.read_all(Dead { reason: 1 })
+        Ok(_)  => test.fail("a dead stream produced output")
+        Err(f) =>
+            test.assert_eq_str(lz4error.fault_name(f), "source-failed")
+            test.assert_eq_str(f.message(), "the input stream failed: timed out")
+            test.assert(lz4error.is_incomplete(f))

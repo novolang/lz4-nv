@@ -1,25 +1,25 @@
 // lz4error.nv — every way an LZ4 block or frame can refuse to be
 // decoded, and where in it that happened.
 //
-// ONE POSITION, NOT THREE.  A Zstandard file needs a frame index, a
+// One position, not three.  A Zstandard file needs a frame index, a
 // block index and a byte offset to say where a fault was; an LZ4 fault
 // needs the byte, because a block is a flat run of sequences with no
 // sub-structure worth numbering.  So this is an enum whose variants
 // carry their own offset, which is flate-nv's shape, and
 // `offset_of` reads it back.
 //
-// EVERY VARIANT IS PREFIXED.  An enum variant is constructed by NAME
+// Every variant is prefixed.  An enum variant is constructed by name
 // across a whole assembly and not by the type the expression needs, so
 // `Truncated` or `ChecksumMismatch` would be claimed by whichever
 // package declared it first and would break the first program that used
 // two of them.
 //
-// THE OFFSET IS IN THE COMPRESSED STREAM, ALWAYS.  Counted from the
+// The offset is in the compressed stream, always.  Counted from the
 // first byte of the first `feed`, across every chunk, because a caller
 // feeding 64 KiB at a time does not know where a chunk started in the
-// file either.  `-1` for the three faults with no byte to blame: a
-// parameter the caller chose, a buffer the caller sized, and a
-// transport that gave up before a byte arrived.
+// file either.  `-1` for the two faults with no byte to blame: a
+// parameter the caller chose, and a transport that gave up before a
+// byte arrived.
 
 // Why an LZ4 block or frame could not be decoded.
 //
@@ -73,7 +73,7 @@ pub enum Lz4Fault
     // same distance into 40 KiB is corruption.
     Lz4OffsetTooLarge(offset: Int, distance: Int, available: Int)
     // A block that would produce more bytes than the caller's buffer
-    // holds.  **This is the refusal that makes the decoder safe**: an
+    // holds.  This is the refusal that makes the decoder safe: an
     // LZ4 block does not carry its own output size, so a decoder
     // without this check is one a malformed block can make write past
     // the end of a buffer.  Carries the capacity, which is the number
@@ -88,7 +88,7 @@ pub enum Lz4Fault
     // A block's four-byte XXH32 did not match the bytes as they were
     // stored.  Carries both values.
     Lz4BadBlockChecksum(offset: Int, found: Int, computed: Int)
-    // The frame's four-byte XXH32 over the DECOMPRESSED content did not
+    // The frame's four-byte XXH32 over the decompressed content did not
     // match.  A different check from the block one and a different
     // failure: the blocks were intact and what they produced was not
     // what was compressed.
@@ -116,7 +116,7 @@ pub enum Lz4Fault
     // decade.
     //
     // Spelled differently from the frame kind on purpose: a variant is
-    // constructed by NAME, so two variants spelled the same — even in
+    // constructed by name, so two variants spelled the same — even in
     // one package — are ambiguous at every call site.
     Lz4LegacyUnsupported(offset: Int)
     // The caller's own stream failed underneath `lz4read.read_all`.
@@ -131,7 +131,7 @@ pub enum Lz4Fault
 
 // Where in the compressed stream the fault was found.
 //
-// `-1` for the three that are not about a place: a parameter the caller
+// `-1` for the two that are not about a place: a parameter the caller
 // chose, and a transport failure where the stream never got as far as a
 // byte to blame.
 //
@@ -142,7 +142,26 @@ pub enum Lz4Fault
 //     println("${lz4error.offset_of(Lz4BadParameter(21))}")     // -1
 // ```
 pub fn offset_of(f: Lz4Fault) -> Int
-    todo("lz4-nv.lz4error.offset_of")
+    match f
+        Lz4BadMagic(o)                  => o
+        Lz4BadVersion(o, _)             => o
+        Lz4ReservedBitSet(o)            => o
+        Lz4BadHeaderChecksum(o, _, _)   => o
+        Lz4BadBlockMaxSize(o, _)        => o
+        Lz4BlockTooLarge(o, _, _)       => o
+        Lz4ZeroOffset(o)                => o
+        Lz4OffsetTooLarge(o, _, _)      => o
+        Lz4OutputFull(o, _)             => o
+        Lz4BadBlockEnd(o)               => o
+        Lz4BadBlockChecksum(o, _, _)    => o
+        Lz4BadContentChecksum(o, _, _)  => o
+        Lz4ContentSizeMismatch(o, _, _) => o
+        Lz4DictionaryMissing(o, _)      => o
+        Lz4TruncatedStream(o)           => o
+        Lz4TrailingBytes(o)             => o
+        Lz4LegacyUnsupported(o)         => o
+        Lz4SourceFailed(_)              => -1
+        Lz4BadParameter(_)              => -1
 
 // The fault's stable name, for a message or a log line.
 //
@@ -157,7 +176,26 @@ pub fn offset_of(f: Lz4Fault) -> Int
 //     println("${lz4error.fault_name(Lz4ZeroOffset(0))}")       // zero-offset
 // ```
 pub fn fault_name(f: Lz4Fault) -> Str
-    todo("lz4-nv.lz4error.fault_name")
+    match f
+        Lz4BadMagic(_)                  => "bad-magic"
+        Lz4BadVersion(_, _)             => "bad-version"
+        Lz4ReservedBitSet(_)            => "reserved-bit-set"
+        Lz4BadHeaderChecksum(_, _, _)   => "bad-header-checksum"
+        Lz4BadBlockMaxSize(_, _)        => "bad-block-max-size"
+        Lz4BlockTooLarge(_, _, _)       => "block-too-large"
+        Lz4ZeroOffset(_)                => "zero-offset"
+        Lz4OffsetTooLarge(_, _, _)      => "offset-too-large"
+        Lz4OutputFull(_, _)             => "output-full"
+        Lz4BadBlockEnd(_)               => "bad-block-end"
+        Lz4BadBlockChecksum(_, _, _)    => "bad-block-checksum"
+        Lz4BadContentChecksum(_, _, _)  => "bad-content-checksum"
+        Lz4ContentSizeMismatch(_, _, _) => "content-size-mismatch"
+        Lz4DictionaryMissing(_, _)      => "dictionary-missing"
+        Lz4TruncatedStream(_)           => "truncated-stream"
+        Lz4TrailingBytes(_)             => "trailing-bytes"
+        Lz4LegacyUnsupported(_)         => "legacy-unsupported"
+        Lz4SourceFailed(_)              => "source-failed"
+        Lz4BadParameter(_)              => "bad-parameter"
 
 // The standard `Error` implementation, so an LZ4 fault can be reported
 // by anything that reports errors.
@@ -167,14 +205,19 @@ impl Error for Lz4Fault
     // in the text rather than left for the caller to add, because a
     // compressed block has no other landmark a person can navigate to.
     fn message(self) -> Str
-        todo("lz4-nv.lz4error.Lz4Fault.message")
+        let reason = reason_of(self)
+        let at = offset_of(self)
+        if at >= 0
+            "at byte ${at}: ${reason}"
+        else
+            reason
 
 // Whether more bytes could turn this fault into a success.
 //
 // Exactly two say yes — `Lz4TruncatedStream`, where the frame has not
 // arrived, and `Lz4SourceFailed`, where the transport may recover.
 // Everything else says no.  That is the whole question a caller
-// deciding whether to RETRY is asking, and one that wants the finer
+// deciding whether to retry is asking, and one that wants the finer
 // distinction matches the variant.
 //
 // ```novo
@@ -184,12 +227,15 @@ impl Error for Lz4Fault
 //     println("${lz4error.is_incomplete(Lz4TruncatedStream(9))}")   // true
 // ```
 pub fn is_incomplete(f: Lz4Fault) -> Bool
-    todo("lz4-nv.lz4error.is_incomplete")
+    match f
+        Lz4TruncatedStream(_) => true
+        Lz4SourceFailed(_)    => true
+        _                     => false
 
 // Whether this fault means the bytes are damaged, as opposed to
 // missing, unsupported or asked for wrongly.
 //
-// `Lz4OutputFull` answers **false**, and that is the interesting one: a
+// `Lz4OutputFull` answers false, and that is the interesting one: a
 // buffer too small for a block is the caller's sizing meeting a
 // perfectly good block, and a caller that read it as corruption would
 // throw away data it could have had by asking for more room.
@@ -201,4 +247,42 @@ pub fn is_incomplete(f: Lz4Fault) -> Bool
 //     println("${lz4error.is_corrupt(Lz4OutputFull(0, 1024))}")     // false
 // ```
 pub fn is_corrupt(f: Lz4Fault) -> Bool
-    todo("lz4-nv.lz4error.is_corrupt")
+    match f
+        Lz4BadMagic(_)                  => true
+        Lz4BadVersion(_, _)             => true
+        Lz4ReservedBitSet(_)            => true
+        Lz4BadHeaderChecksum(_, _, _)   => true
+        Lz4BadBlockMaxSize(_, _)        => true
+        Lz4BlockTooLarge(_, _, _)       => true
+        Lz4ZeroOffset(_)                => true
+        Lz4OffsetTooLarge(_, _, _)      => true
+        Lz4BadBlockEnd(_)               => true
+        Lz4BadBlockChecksum(_, _, _)    => true
+        Lz4BadContentChecksum(_, _, _)  => true
+        Lz4ContentSizeMismatch(_, _, _) => true
+        _                               => false
+
+// ── Internals ────────────────────────────────────────────────────────
+
+// The sentence for a fault, without its position.
+fn reason_of(f: Lz4Fault) -> Str
+    match f
+        Lz4BadMagic(_)                                => "not an LZ4 frame: the magic number is none of the three the format defines"
+        Lz4BadVersion(_, version)                     => "unsupported frame version ${version}, want 1"
+        Lz4ReservedBitSet(_)                          => "a reserved bit is set in the frame descriptor"
+        Lz4BadHeaderChecksum(_, found, computed)      => "the frame descriptor checksum is ${found}, computed ${computed}"
+        Lz4BadBlockMaxSize(_, code)                   => "the block maximum size code ${code} is reserved, want 4 to 7"
+        Lz4BlockTooLarge(_, size, allowed)            => "a block of ${size} bytes exceeds the ${allowed} the frame allows"
+        Lz4ZeroOffset(_)                              => "a match offset of zero"
+        Lz4OffsetTooLarge(_, distance, available)     => "a match reaches back ${distance} bytes, only ${available} are available"
+        Lz4OutputFull(_, capacity)                    => "the output would exceed its capacity of ${capacity} bytes"
+        Lz4BadBlockEnd(_)                             => "the block breaks the end-of-block rules"
+        Lz4BadBlockChecksum(_, found, computed)       => "the block checksum is ${found}, computed ${computed}"
+        Lz4BadContentChecksum(_, found, computed)     => "the content checksum is ${found}, computed ${computed}"
+        Lz4ContentSizeMismatch(_, declared, produced) => "the frame declares ${declared} content bytes and produced ${produced}"
+        Lz4DictionaryMissing(_, id)                   => "the frame needs dictionary ${id}, which was not supplied"
+        Lz4TruncatedStream(_)                         => "the stream ends inside a frame"
+        Lz4TrailingBytes(_)                           => "bytes follow the last frame"
+        Lz4LegacyUnsupported(_)                       => "the legacy frame format is not supported"
+        Lz4SourceFailed(cause)                        => "the input stream failed: ${cause.message()}"
+        Lz4BadParameter(value)                        => "the parameter ${value} is out of range"

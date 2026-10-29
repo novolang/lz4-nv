@@ -1,407 +1,178 @@
-// lz4frame_tests.nv — the API suite for the frame format: the three
-// magics, the descriptor's two flag bytes, the block size field, the
-// end mark, XXH32, and the reader and writer's contracts.
+// lz4frame_tests.nv — the frame format: the three magics, the
+// descriptor and its checksum, the block size field.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lz4-nv.<module>.<fn>`.
-//
-// WHERE THE NUMBERS COME FROM.  The LZ4 frame format specification,
-// version 1.6.3, which fixes all of it: the frame magic `0x184D2204`,
-// the sixteen skippable magics `0x184D2A50 + tag`, the legacy magic
-// `0x184C2102`; FLG's version in bits 7-6, block independence in bit 5,
-// block checksum in 4, content size in 3, content checksum in 2, and
-// dictionary identifier in 0; BD's three-bit block maximum in bits 6-4
-// with only 4 through 7 defined; the header checksum being the SECOND
-// byte of the XXH32 of the descriptor; a block's size field with its
-// top bit meaning "stored"; and a four-byte end mark of zero.
-//
-// XXH32's published vector — `0x02CC5D05` for the empty input at seed
-// zero, which is what `xxhsum -H0` prints for an empty file — is the
-// one value here that is not from the frame specification.
-//
-// The reference implementation's corpus is the oracle the row on the
-// grid names, and it arrives as a generated run beside this file when
-// the bodies land.
+// The descriptors are the bytes lz4_Frame_format.md describes, built
+// with vectors/lz4ref.py; 04224d186440a7 is the descriptor the `lz4`
+// tool writes for an empty input.
 
-use std.test
 use std.bytes
+use std.test
 use lz4frame
-use lz4read
-use lz4write
-use lz4xxh
 use lz4error
 
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn parsed(h: Str, at: Int) -> Lz4FrameHeader
+    match lz4frame.parse_header(hex(h), at)
+        Ok(x)  => x
+        Err(_) => lz4frame.default_header()
+
+fn refused(h: Str, at: Int) -> Str
+    match lz4frame.parse_header(hex(h), at)
+        Ok(_)  => "accepted"
+        Err(f) => f.message()
+
 @test
-fn test_the_three_magics_are_the_ones_the_format_fixes() [io]
-    test.case("the frame magic, 0x184D2204")
-    test.assert(lz4frame.magic() == 407708164)
-    test.assert(lz4frame.frame_kind(407708164) == Some(Lz4StandardFrame))
+fn test_the_three_magics() [io]
+    test.assert_eq(lz4frame.magic(), 0x184D2204)
+    test.assert_eq(lz4frame.skippable_magic_base(), 0x184D2A50)
+    test.assert_eq(lz4frame.legacy_magic(), 0x184C2102)
+    test.assert_eq(lz4frame.version(), 1)
 
-    test.case("the skippable base, 0x184D2A50, and its sixteen tags")
-    test.assert(lz4frame.skippable_magic_base() == 407710288)
-    test.assert(lz4frame.frame_kind(407710288) == Some(Lz4SkippableFrame))
-    test.assert(lz4frame.frame_kind(407710303) == Some(Lz4SkippableFrame))
-    test.assert(lz4frame.frame_kind(407710304) == None)
-
-    test.case("the legacy magic, 0x184C2102 — recognised, and refused later")
-    test.assert(lz4frame.legacy_magic() == 407642370)
-    test.assert(lz4frame.frame_kind(407642370) == Some(Lz4LegacyFrame))
-
-    test.case("and anything else is not LZ4 at all")
+@test
+fn test_a_magic_names_its_kind() [io]
+    test.assert_eq_str(lz4frame.kind_name(lz4frame.frame_kind(0x184D2204) ?? Lz4LegacyFrame), "standard")
+    test.assert_eq_str(lz4frame.kind_name(lz4frame.frame_kind(0x184C2102) ?? Lz4StandardFrame), "legacy")
+    test.case("all sixteen skippable magics, and only those")
+    for tag in 0..16
+        test.assert_eq_str(lz4frame.kind_name(lz4frame.frame_kind(0x184D2A50 + tag) ?? Lz4StandardFrame), "skippable")
+        test.assert_eq(lz4frame.skippable_tag(0x184D2A50 + tag), tag)
+    test.assert(lz4frame.frame_kind(0x184D2A60) == None)
     test.assert(lz4frame.frame_kind(0) == None)
-    test.assert(lz4frame.frame_kind(4247762216) == None)
-
-    test.case("the tag is the low nibble, and -1 for a magic that has none")
-    test.assert(lz4frame.skippable_tag(407710302) == 14)
-    test.assert(lz4frame.skippable_tag(407708164) == -1)
-
-    test.case("the kinds name themselves")
-    test.assert(lz4frame.kind_name(Lz4StandardFrame) == "lz4")
-    test.assert(lz4frame.kind_name(Lz4SkippableFrame) == "skippable")
-    test.assert(lz4frame.kind_name(Lz4LegacyFrame) == "legacy")
+    test.assert(lz4frame.frame_kind(0x04224D18) == None)
+    test.case("a magic that is not skippable has no tag")
+    test.assert_eq(lz4frame.skippable_tag(0x184D2204), -1)
+    test.assert_eq(lz4frame.skippable_tag(0), -1)
 
 @test
-fn test_the_descriptor_s_two_flag_bytes_say_everything_about_a_frame() [io]
-    test.case("the version this package speaks is 1")
-    test.assert(lz4frame.version() == 1)
+fn test_block_maximum_sizes_have_four_codes() [io]
+    test.assert_eq(lz4frame.max_size_bytes(Lz4Max64K), 65536)
+    test.assert_eq(lz4frame.max_size_bytes(Lz4Max256K), 262144)
+    test.assert_eq(lz4frame.max_size_bytes(Lz4Max1M), 1048576)
+    test.assert_eq(lz4frame.max_size_bytes(Lz4Max4M), 4194304)
+    test.assert_eq(lz4frame.max_size_code(Lz4Max64K), 4)
+    test.assert_eq(lz4frame.max_size_code(Lz4Max256K), 5)
+    test.assert_eq(lz4frame.max_size_code(Lz4Max1M), 6)
+    test.assert_eq(lz4frame.max_size_code(Lz4Max4M), 7)
+    for code in 4..8
+        test.assert_eq(lz4frame.max_size_code(lz4frame.max_size_of(code) ?? Lz4Max64K), code)
+    test.case("codes 0 to 3 and above 7 are reserved")
+    for code in [0, 1, 2, 3, 8, -1]
+        test.assert(lz4frame.max_size_of(code) == None)
 
-    test.case("the reference tool's default descriptor, decoded")
+@test
+fn test_the_default_descriptor_is_the_reference_tools_empty_frame() [io]
     let d = lz4frame.default_header()
-    test.assert(d.block_max == Lz4Max64K)
+    test.assert_eq(lz4frame.max_size_code(d.block_max), 4)
     test.assert(d.block_independent)
-    test.assert(d.block_checksum == false)
+    test.assert(not d.block_checksum)
     test.assert(d.content_checksum)
-    test.assert(d.content_size == -1)
-    test.assert(d.dictionary_id == 0)
-
-    test.case("and encoded: version 1, independent, content checksum on")
-    // 0b01100100 — version 01, B.Indep 1, C.Checksum 1.
-    test.assert(lz4frame.flg_of(d) == 100)
-    // 0b01000000 — block maximum code 4 in bits 6-4.
-    test.assert(lz4frame.bd_of(d) == 64)
-
-    test.case("the header's length comes out of FLG alone")
-    // No content size and no dictionary identifier: FLG, BD, HC.
-    test.assert(lz4frame.header_length(100) == 7)
-    // Content size set (bit 3): eight bytes more.
-    test.assert(lz4frame.header_length(108) == 15)
-    // Dictionary identifier set (bit 0): four bytes more.
-    test.assert(lz4frame.header_length(101) == 11)
-    // Both: nineteen, which is the longest header there is.
-    test.assert(lz4frame.header_length(109) == 19)
-
-    test.case("a version other than 1 is refused before anything is sized")
-    test.assert(lz4frame.header_length(164) == -1)
-
-    test.case("and so is a reserved bit")
-    test.assert(lz4frame.header_length(102) == -1)
+    test.assert_eq(d.content_size, -1)
+    test.assert_eq(d.dictionary_id, 0)
+    test.assert_eq(d.header_bytes, 7)
+    test.assert_eq(lz4frame.flg_of(d), 0x64)
+    test.assert_eq(lz4frame.bd_of(d), 0x40)
+    let p = parsed("04224d186440a7", 0)
+    test.assert_eq(lz4frame.flg_of(p), 0x64)
+    test.assert_eq(p.header_bytes, 7)
 
 @test
-fn test_the_block_maximum_is_four_sizes_and_nothing_between() [io]
-    test.case("the four codes are 4 through 7")
-    test.assert(lz4frame.max_size_code(Lz4Max64K) == 4)
-    test.assert(lz4frame.max_size_code(Lz4Max256K) == 5)
-    test.assert(lz4frame.max_size_code(Lz4Max1M) == 6)
-    test.assert(lz4frame.max_size_code(Lz4Max4M) == 7)
-
-    test.case("and the four sizes")
-    test.assert(lz4frame.max_size_bytes(Lz4Max64K) == 65536)
-    test.assert(lz4frame.max_size_bytes(Lz4Max256K) == 262144)
-    test.assert(lz4frame.max_size_bytes(Lz4Max1M) == 1048576)
-    test.assert(lz4frame.max_size_bytes(Lz4Max4M) == 4194304)
-
-    test.case("codes 0 to 3 are reserved and answer None")
-    test.assert(lz4frame.max_size_of(4) == Some(Lz4Max64K))
-    test.assert(lz4frame.max_size_of(7) == Some(Lz4Max4M))
-    test.assert(lz4frame.max_size_of(3) == None)
-    test.assert(lz4frame.max_size_of(0) == None)
+fn test_header_length_comes_from_the_flag_byte_alone() [io]
+    test.assert_eq(lz4frame.header_length(0x64), 7)
+    test.assert_eq(lz4frame.header_length(0x6C), 15)
+    test.assert_eq(lz4frame.header_length(0x65), 11)
+    test.assert_eq(lz4frame.header_length(0x6D), 19)
+    test.case("a version other than 1, or a reserved bit, has no length")
+    test.assert_eq(lz4frame.header_length(0x24), -1)
+    test.assert_eq(lz4frame.header_length(0xA4), -1)
+    test.assert_eq(lz4frame.header_length(0xE4), -1)
+    test.assert_eq(lz4frame.header_length(0x66), -1)
 
 @test
-fn test_a_block_size_field_carries_a_stored_bit_that_is_not_a_length() [io]
-    test.case("a plain size is a compressed block")
-    let b = lz4frame.block_size_of(100)
-    test.assert(b.size == 100)
-    test.assert(b.uncompressed == false)
+fn test_every_option_survives_a_parse_and_a_write() [io]
+    test.case("linked blocks with block checksums and no content checksum")
+    let a = parsed("04224d185040c0", 0)
+    test.assert(not a.block_independent)
+    test.assert(a.block_checksum)
+    test.assert(not a.content_checksum)
+    test.assert_eq(lz4frame.flg_of(a), 0x50)
+    test.case("a declared content size")
+    let b = parsed("04224d186c40393000000000000053", 0)
+    test.assert_eq(b.content_size, 12345)
+    test.assert_eq(b.header_bytes, 15)
+    test.assert_eq(lz4frame.flg_of(b), 0x6C)
+    test.case("a dictionary identifier")
+    let c = parsed("04224d1865400403020147", 0)
+    test.assert_eq(c.dictionary_id, 0x01020304)
+    test.assert_eq(c.content_size, -1)
+    test.assert_eq(c.header_bytes, 11)
+    test.assert_eq(lz4frame.flg_of(c), 0x65)
+    test.case("both, with 4 MiB blocks")
+    let d = parsed("04224d186d70010000000000000009000000ea", 0)
+    test.assert_eq(d.content_size, 1)
+    test.assert_eq(d.dictionary_id, 9)
+    test.assert_eq(d.header_bytes, 19)
+    test.assert_eq(lz4frame.bd_of(d), 0x70)
+    test.assert_eq(lz4frame.flg_of(d), 0x6D)
+    test.case("a size that does not fit a signed 64-bit number is clamped, not read as 'none'")
+    test.assert_eq(parsed("04224d186c40050000000000008046", 0).content_size, 9223372036854775807)
 
-    test.case("the top bit says the bytes ARE the data")
-    // A reader that masked bit 31 into the length would ask for two
-    // gigabytes.
-    let u = lz4frame.block_size_of(2147483748)
-    test.assert(u.size == 100)
-    test.assert(u.uncompressed)
+@test
+fn test_a_header_can_start_anywhere_in_the_buffer() [io]
+    let h = parsed("aabbcc" + "04224d186440a7" + "ddee", 3)
+    test.assert_eq(h.header_bytes, 7)
+    test.assert_eq_str(refused("aabbcc" + "04224d18644000", 3),
+        "at byte 9: the frame descriptor checksum is 0, computed 167")
 
-    test.case("and the writer's side agrees")
-    test.assert(lz4frame.block_size_field(100, false) == 100)
-    test.assert(lz4frame.block_size_field(100, true) == 2147483748)
+@test
+fn test_a_bad_descriptor_is_refused_by_name() [io]
+    test.case("not an LZ4 frame")
+    test.assert_eq_str(refused("05224d186440a7", 0),
+        "at byte 0: not an LZ4 frame: the magic number is none of the three the format defines")
+    test.case("a version that is not 1")
+    test.assert_eq_str(refused("04224d182440ad", 0), "at byte 4: unsupported frame version 0, want 1")
+    test.assert_eq_str(refused("04224d18a440f2", 0), "at byte 4: unsupported frame version 2, want 1")
+    test.case("a reserved bit in FLG, and in BD")
+    test.assert_eq_str(refused("04224d18664077", 0), "at byte 4: a reserved bit is set in the frame descriptor")
+    test.assert_eq_str(refused("04224d186441ee", 0), "at byte 5: a reserved bit is set in the frame descriptor")
+    test.assert_eq_str(refused("04224d1864c042", 0), "at byte 5: a reserved bit is set in the frame descriptor")
+    test.case("a reserved block size code")
+    test.assert_eq_str(refused("04224d18643013", 0),
+        "at byte 5: the block maximum size code 3 is reserved, want 4 to 7")
+    test.case("a wrong checksum")
+    test.assert_eq_str(refused("04224d18644000", 0), "at byte 6: the frame descriptor checksum is 0, computed 167")
 
-    test.case("a field of zero is the END MARK, not an empty block")
-    // A reader that treated it as a block of no bytes would loop.
+@test
+fn test_a_short_descriptor_is_truncated_not_corrupt() [io]
+    for prefix in ["", "04", "04224d", "04224d18", "04224d1864", "04224d186440", "04224d186c4039"]
+        match lz4frame.parse_header(hex(prefix), 0)
+            Ok(_)  => test.fail("accepted ${prefix}")
+            Err(f) =>
+                test.assert_eq_str(lz4error.fault_name(f), "truncated-stream")
+                test.assert(lz4error.is_incomplete(f))
+    test.case("an offset past the end, and a negative one")
+    test.assert_eq_str(refused("04224d186440a7", 9), "at byte 7: the stream ends inside a frame")
+    test.assert_eq_str(refused("04224d186440a7", -1), "at byte 7: the stream ends inside a frame")
+
+@test
+fn test_a_block_size_field_has_a_stored_bit() [io]
+    let plain = lz4frame.block_size_of(100)
+    test.assert_eq(plain.size, 100)
+    test.assert(not plain.uncompressed)
+    let stored = lz4frame.block_size_of(0x80000064)
+    test.assert_eq(stored.size, 100)
+    test.assert(stored.uncompressed)
+    test.assert_eq(lz4frame.block_size_field(100, false), 100)
+    test.assert_eq(lz4frame.block_size_field(100, true), 0x80000064)
+    test.case("zero is the end mark")
     test.assert(lz4frame.is_end_mark(0))
-    test.assert(lz4frame.is_end_mark(100) == false)
-
-    test.case("each checksum the descriptor can ask for is four bytes")
-    test.assert(lz4frame.block_checksum_bytes() == 4)
-    test.assert(lz4frame.content_checksum_bytes() == 4)
-
-    test.case("and a skippable frame is eight bytes plus its content")
-    test.assert(lz4frame.skippable_length(0) == 8)
-    test.assert(lz4frame.skippable_length(24) == 32)
+    test.assert(not lz4frame.is_end_mark(1))
+    test.assert(not lz4frame.is_end_mark(0x80000000))
 
 @test
-fn test_a_descriptor_is_checked_before_anything_is_sized_from_it() [io]
-    test.case("bytes that are not a frame are refused by name")
-    match lz4frame.parse_header(bytes.zeros(16), 0)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("a buffer that stops inside the descriptor is truncated")
-    match lz4frame.parse_header(bytes.from_hex("04224d18") ?? bytes.zeros(0), 0)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4TruncatedStream(4))
-
-    test.case("a version other than 1 is refused with the version in it")
-    // FLG 0xA4 declares version 2.
-    match lz4frame.parse_header(bytes.from_hex("04224d18a44000") ?? bytes.zeros(0), 0)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadVersion(4, 2))
-
-    test.case("a reserved block-maximum code is refused with the code")
-    // FLG 0x64 is fine; BD 0x30 says code 3, which is reserved.
-    match lz4frame.parse_header(bytes.from_hex("04224d18643000") ?? bytes.zeros(0), 0)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadBlockMaxSize(5, 3))
-
-@test
-fn test_xxh32_matches_the_algorithm_s_own_vector() [io]
-    test.case("the empty input at seed zero is 0x02CC5D05")
-    test.assert(lz4xxh.hash(bytes.zeros(0)) == 46947589)
-    test.assert(lz4xxh.as_unsigned_text(46947589) == "46947589")
-
-    test.case("a fresh state has taken nothing and remembers its seed")
-    let h = lz4xxh.start(0)
-    test.assert(h.total == 0)
-    test.assert(h.seed == 0)
-    test.assert(lz4xxh.finish(h) == 46947589)
-
-    test.case("feeding is the same hash as the one-shot form")
-    let one = lz4xxh.hash(bytes.from_str("abc"))
-    let fed = lz4xxh.finish(lz4xxh.feed(lz4xxh.start(0), bytes.from_str("abc")))
-    test.assert(one == fed)
-
-    test.case("and it is the same across a chunk boundary")
-    var s = lz4xxh.start(0)
-    s = lz4xxh.feed(s, bytes.from_str("a"))
-    s = lz4xxh.feed(s, bytes.from_str("bc"))
-    test.assert(lz4xxh.finish(s) == one)
-    test.assert(s.total == 3)
-
-    test.case("the header byte is the SECOND byte of the hash, not the low one")
-    // 0x02CC5D05: the second byte is 0x5D, which is 93.  A reader that
-    // took the low byte gets a mismatch on every valid frame.
-    test.assert(lz4xxh.header_byte(46947589) == 93)
-
-    test.case("and a stripe is 16 bytes")
-    test.assert(lz4xxh.stripe_bytes() == 16)
-
-@test
-fn test_a_fresh_reader_is_between_frames_and_not_yet_failed() [io]
-    test.case("nothing consumed, nothing produced, no frames")
-    let r = lz4read.reader()
-    test.assert(lz4read.total_in(r) == 0)
-    test.assert(lz4read.total_out(r) == 0)
-    test.assert(lz4read.frames_done(r) == 0)
-
-    test.case("between frames is DONE — a zero-frame stream is a whole one")
-    test.assert(lz4read.is_done(r))
-    test.assert(lz4read.error(r) == None)
-
-    test.case("nothing is carried from a frame that has not started")
-    test.assert(lz4read.frame_header(r) == None)
-    test.assert(lz4read.last_skippable(r) == None)
-
-    test.case("the output bound starts unbounded and is set on its own")
-    test.assert(lz4read.capacity_of(r) == -1)
-    test.assert(lz4read.capacity_of(lz4read.with_capacity(r, 1048576)) == 1048576)
-
-    test.case("and strictness changes nothing else")
-    let s = lz4read.with_strict(r)
-    test.assert(lz4read.capacity_of(s) == -1)
-    test.assert(lz4read.error(s) == None)
-
-@test
-fn test_an_empty_chunk_is_not_the_end_of_a_stream() [io]
-    test.case("feeding nothing produces nothing and changes nothing")
-    let (r, out) = lz4read.feed(lz4read.reader(), bytes.zeros(0))
-    test.assert(bytes.len(out) == 0)
-    test.assert(lz4read.total_in(r) == 0)
-    test.assert(lz4read.error(r) == None)
-
-    test.case("and it does not end the stream — finish is what does")
-    test.assert(lz4read.is_done(r))
-    match lz4read.finish(r)
-        Err(_) => test.assert(false)
-        Ok(t)  => test.assert(bytes.len(t) == 0)
-
-@test
-fn test_a_reader_fails_stickily_and_says_where() [io]
-    test.case("bytes that are not a frame are Lz4BadMagic at byte zero")
-    let (r, _) = lz4read.feed(lz4read.reader(), bytes.from_hex("deadbeef") ?? bytes.zeros(0))
-    match lz4read.error(r)
-        None    => test.assert(false)
-        Some(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("a failed reader is not done, and feeding it produces nothing")
-    test.assert(lz4read.is_done(r) == false)
-    let (r2, out) = lz4read.feed(r, bytes.zeros(64))
-    test.assert(bytes.len(out) == 0)
-
-    test.case("the failure is never cleared")
-    match lz4read.error(r2)
-        None    => test.assert(false)
-        Some(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("so finish reports it rather than a truncation")
-    match lz4read.finish(r2)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("a legacy frame is named rather than called 'not LZ4'")
-    let (l, _) = lz4read.feed(lz4read.reader(), bytes.from_hex("02214c18") ?? bytes.zeros(0))
-    match lz4read.error(l)
-        None    => test.assert(false)
-        Some(f) => test.assert(f == Lz4LegacyUnsupported(0))
-
-@test
-fn test_a_skippable_frame_is_passed_over_and_kept() [io]
-    test.case("an empty skippable frame is eight bytes and decodes to nothing")
-    let skip = bytes.from_hex("5e2a4d1800000000") ?? bytes.zeros(0)
-    let (r, out) = lz4read.feed(lz4read.reader(), skip)
-    test.assert(bytes.len(out) == 0)
-    test.assert(lz4read.error(r) == None)
-
-    test.case("it counts as a frame, because concatenated frames are legal")
-    test.assert(lz4read.frames_done(r) == 1)
-    test.assert(lz4read.is_done(r))
-
-    test.case("and its tag is kept, because that is the format's extension point")
-    match lz4read.last_skippable(r)
-        None    => test.assert(false)
-        Some(s) =>
-            test.assert(s.tag == 14)
-            test.assert(bytes.len(s.content) == 0)
-
-@test
-fn test_a_buffer_can_be_inspected_before_it_is_decoded() [io]
-    test.case("bytes that are not a frame are an error rather than a -1")
-    match lz4read.declared_size(bytes.zeros(16))
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("an empty buffer is zero frames, which is a whole stream")
-    match lz4read.decompress(bytes.zeros(0))
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 0)
-
-    test.case("and a frame that stops short is refused rather than truncated")
-    match lz4read.decompress(bytes.from_hex("04224d1864") ?? bytes.zeros(0))
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4TruncatedStream(5))
-
-@test
-fn test_read_all_is_charged_what_the_caller_s_stream_costs() [io]
-    test.case("an in-memory Buffer costs nothing, so this call is effect-free")
-    // `impl Read[] for Buffer` supplies no effects, so `read_all`'s
-    // `[e]` row is empty here — the whole point of binding the trait's
-    // effect parameter rather than naming `[io]`.
-    match lz4read.read_all(Buffer.from_str(""))
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 0)
-
-    test.case("and bytes that are not a frame come back as the same fault")
-    match lz4read.read_all(Buffer.from_str("not a frame"))
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadMagic(0))
-
-    test.case("a dictionary goes in before the first chunk")
-    let d = lz4read.with_dictionary(lz4read.reader(), bytes.zeros(64))
-    test.assert(lz4read.total_out(d) == 0)
-    test.assert(lz4read.error(d) == None)
-
-@test
-fn test_the_writer_decides_its_descriptor_before_the_first_byte() [io]
-    test.case("the table log is bounded, and a bad one refuses the writer")
-    match lz4write.writer(lz4frame.default_header(), 12)
-        Err(_) => test.assert(false)
-        Ok(w)  =>
-            test.assert(lz4write.taken(w) == 0)
-            test.assert(lz4write.pending(w) == 0)
-            test.assert(w.frame.block_independent)
-    match lz4write.writer(lz4frame.default_header(), 21)
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadParameter(21))
-
-    test.case("pushing nothing takes nothing and holds nothing")
-    match lz4write.writer(lz4frame.default_header(), 12)
-        Err(_) => test.assert(false)
-        Ok(w)  =>
-            let (p, out) = lz4write.push(w, bytes.zeros(0))
-            test.assert(bytes.len(out) >= 0)
-            test.assert(lz4write.taken(p) == 0)
-
-    test.case("and pushing content holds it until a block is full")
-    match lz4write.writer(lz4frame.default_header(), 12)
-        Err(_) => test.assert(false)
-        Ok(w)  =>
-            let (q, _) = lz4write.push(w, bytes.zeros(16))
-            test.assert(lz4write.taken(q) == 16)
-            test.assert(lz4write.pending(q) == 16)
-
-    test.case("closing produces a whole frame")
-    match lz4write.writer(lz4frame.default_header(), 12)
-        Err(_) => test.assert(false)
-        Ok(w)  =>
-            match lz4write.close(w)
-                Err(_) => test.assert(false)
-                Ok(b)  => test.assert(bytes.len(b) >= 11)
-
-@test
-fn test_the_writer_s_worst_case_is_a_real_bound() [io]
-    test.case("an empty frame still costs a header, an end mark and a checksum")
-    let h = lz4frame.default_header()
-    test.assert(lz4write.frame_bound(0, h) >= 11)
-
-    test.case("the bound grows with the input, never below it")
-    test.assert(lz4write.frame_bound(1024, h) > 1024)
-    test.assert(lz4write.frame_bound(1048576, h) > 1048576)
-
-    test.case("and a larger block maximum costs fewer size fields")
-    // 64 KiB blocks spend four bytes per 64 KiB; 4 MiB blocks spend four
-    // per 4 MiB, so the same content costs less framing.
-    let big = Lz4FrameHeader { block_max: Lz4Max4M, block_independent: true,
-                               block_checksum: false, content_checksum: true,
-                               content_size: -1, dictionary_id: 0,
-                               header_bytes: 7 }
-    test.assert(lz4write.frame_bound(1048576, big)
-                < lz4write.frame_bound(1048576, h))
-
-    test.case("a whole frame comes out of compress")
-    match lz4write.compress(bytes.zeros(0), h)
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) >= 11)
-
-@test
-fn test_a_skippable_frame_can_be_written_as_well_as_read() [io]
-    test.case("eight bytes of framing plus the content")
-    match lz4write.skippable_frame(14, bytes.zeros(8))
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 16)
-
-    test.case("an empty one is exactly eight")
-    match lz4write.skippable_frame(0, bytes.zeros(0))
-        Err(_) => test.assert(false)
-        Ok(b)  => test.assert(bytes.len(b) == 8)
-
-    test.case("and a tag outside the low nibble is refused")
-    match lz4write.skippable_frame(16, bytes.zeros(0))
-        Ok(_)  => test.assert(false)
-        Err(f) => test.assert(f == Lz4BadParameter(16))
+fn test_the_trailer_sizes() [io]
+    test.assert_eq(lz4frame.block_checksum_bytes(), 4)
+    test.assert_eq(lz4frame.content_checksum_bytes(), 4)
+    test.assert_eq(lz4frame.skippable_length(0), 8)
+    test.assert_eq(lz4frame.skippable_length(100), 108)

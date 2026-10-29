@@ -1,4 +1,4 @@
-// tests/embedded_probe.nv — the package's device claim, as a program
+// Tests/embedded_probe.nv — the package's device claim, as a program
 // that either builds for a Cortex-M or does not.
 //
 // The shard audit's `core-embedded` row copies this and the modules its
@@ -6,31 +6,30 @@
 //
 //   novo build --target=nrf52-qemu src/probe.nv
 //
-// which produces a real Cortex-M4 ELF or fails.  The consumer that
-// makes the claim worth having is a BOOTLOADER: a device that updates
+// Which produces a real Cortex-M4 elf or fails.  The consumer that
+// makes the claim worth having is a bootloader: a device that updates
 // itself over the air receives a compressed image, and the part of it
 // that decompresses runs before the application does — no heap, a few
 // kilobytes of stack, and an output that is the flash window it is
 // about to write.  LZ4 is the format for that job, and this is the loop
 // that job runs.
 //
-// IT BUILDS; IT DOES NOT RUN.  Every function it calls is a `todo()`
-// today, so a device that executed this would panic on the first line
-// of `main`.  What is being checked is the tier: `--target=nrf52-qemu`
-// stamps `@tier(embedded)` on every function it compiles, so the
-// checker walks the module and refuses a `Str` concatenation, a list
-// literal or an unbounded `while` wherever the implementation later
-// puts one.
-//
-// THE DECODER OWNS NO OUTPUT BUFFER, AND THAT IS THE POINT.  `step`
-// answers what to DO with each compressed byte — append this literal,
+// What the build checks.  `--target=nrf52-qemu` stamps `@tier(embedded)`
+// on every function it compiles, so the checker walks `lz4core` and
+// refuses a `Str` concatenation, a list literal or an unbounded `while`
+// wherever one appears.  The program also checks its own answers and
+// prints pass or fail on the serial line, so a run on a device or an
+// emulator says whether the arithmetic came out right.
+
+// The decoder owns no output buffer, and that is the point.  `step`
+// answers what to do with each compressed byte — append this literal,
 // copy this many bytes from this far back — and the caller's own
 // storage is where it happens.  On this device that storage is a flash
 // window written through `hal`, not memory this package could hold:
 // `@value` data is immutable (SPEC § 14.3), so a fixed array inside one
 // cannot be written into, and a heap list is what the tier refuses.
 // heapless-nv's `BoundedVec` has the same shape for the same reason —
-// it answers the INDEX to write at and stores nothing.
+// it answers the index to write at and stores nothing.
 //
 // So the loop below drives the decoder over a block held in flash and
 // sends what comes out through the one serial line a bootloader has.
@@ -38,8 +37,8 @@
 // so no block can make the decoder ask for more output than the window
 // holds.
 //
-// `lz4block`, `lz4frame`, `lz4read` AND `lz4write` ARE NOT USED HERE,
-// and that is the module split rather than a convenience: they speak
+// `lz4block`, `lz4frame`, `lz4read`, `lz4write` and `lz4xxh` are not used
+// here, and that is the module split rather than a convenience: they speak
 // `Bytes`, the embedded runtime defines no `novo_bytes_*` symbol, and
 // one host-only function anywhere in a compilation unit is an undefined
 // symbol at embedded link time whether or not the firmware calls it.
@@ -48,7 +47,7 @@ use lz4core
 
 // Sixteen bytes of an LZ4 block, the way firmware holds one.
 //
-// The array is a FIELD of a `@value` struct rather than a return type,
+// The array is a field of a `@value` struct rather than a return type,
 // because `[u8; N]` is a true inline array only inside one — outside,
 // the annotation still means a list, and a list literal is an implicit
 // heap allocation the tier refuses (SPEC § 14.4).
@@ -113,7 +112,7 @@ fn main() [hw]
             hal.uart.write(".")
         else if s.action == a_copy
             // The caller does the copy, from its own storage, byte by
-            // byte FORWARDS — it may overlap its own source, because an
+            // byte forwards — it may overlap its own source, because an
             // offset of 1 with a length of 100 is one byte repeated a
             // hundred times, and a wide move would produce different
             // bytes.
@@ -156,4 +155,8 @@ fn main() [hw]
     if f_trunc + f_zero + f_far + f_full + f_end > 0
         hal.uart.write("#")
 
-    hal.uart.write("lz4-nv: a window at a time, and never past its end\n")
+    let right = tok == 0x3A and tl == 3 and tm == 14 and cont == 2 and out == 15 and made == 15 and took == 17 and reach == 15 and verdict == 0
+    if right
+        hal.uart.write("\nPASS: lz4-embedded\n")
+    else
+        hal.uart.write("\nFAIL: lz4-embedded\n")

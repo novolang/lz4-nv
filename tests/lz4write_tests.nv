@@ -1,0 +1,230 @@
+// lz4write_tests.nv — the frame writer: the bytes it emits for an empty
+// frame match the `lz4` tool's, every frame it writes reads back, a
+// stored block is marked as one, and the bound holds.
+
+use std.bytes
+use std.test
+use lz4write
+use lz4read
+use lz4frame
+use lz4error
+use lz4xxh
+
+fn hex(s: Str) -> Bytes
+    bytes.from_hex(s) ?? bytes.zeros(0)
+
+fn text(n: Int) -> Bytes
+    let t = bytes.from_str("the quick brown fox jumps over the lazy dog; pack my box with five dozen liquor jugs. ")
+    var b = bytes.zeros(n)
+    for i in 0..n
+        bytes.set_u8(b, i, bytes.byte_at(t, (i + i / 997 * 3) % bytes.len(t)) ?? 0)
+    b
+
+fn noise(n: Int) -> Bytes
+    var b = bytes.zeros(n)
+    var x = 12345
+    for i in 0..n
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        bytes.set_u8(b, i, (x >> 16) & 255)
+    b
+
+fn header(independent: Bool, block_checksum: Bool, content_checksum: Bool,
+          code: Int) -> Lz4FrameHeader
+    Lz4FrameHeader { block_max: lz4frame.max_size_of(code) ?? Lz4Max64K, block_independent: independent,
+                     block_checksum: block_checksum, content_checksum: content_checksum,
+                     content_size: -1, dictionary_id: 0, header_bytes: 7 }
+
+fn written(data: Bytes, h: Lz4FrameHeader) -> Bytes
+    match lz4write.compress(data, h)
+        Ok(f)  => f
+        Err(_) => bytes.zeros(0)
+
+fn same(a: Bytes, b: Bytes) -> Bool
+    bytes.len(a) == bytes.len(b) and lz4xxh.hash(a) == lz4xxh.hash(b)
+
+fn open_writer(h: Lz4FrameHeader) -> Lz4Writer
+    match lz4write.writer(h, 12)
+        Ok(w)  => w
+        Err(_) => open_writer(h)
+
+@test
+fn test_an_empty_frame_is_the_reference_tools() [io]
+    let w = open_writer(lz4frame.default_header())
+    match lz4write.close(w)
+        Ok(f)  => test.assert_eq_str(bytes.to_hex(f), "04224d186440a700000000055dcc02")
+        Err(e) => test.fail(e.message())
+    test.assert_eq(lz4write.taken(w), 0)
+    test.assert_eq(lz4write.pending(w), 0)
+
+@test
+fn test_the_writer_range() [io]
+    for log in [9, 21]
+        match lz4write.writer(lz4frame.default_header(), log)
+            Ok(_)  => test.fail("a table of log ${log} was accepted")
+            Err(f) => test.assert_eq_str(lz4error.fault_name(f), "bad-parameter")
+    for log in [10, 20]
+        match lz4write.writer(lz4frame.default_header(), log)
+            Ok(w)  => test.assert_eq(lz4write.taken(w), 0)
+            Err(_) => test.fail("a table of log ${log} was refused")
+
+@test
+fn test_the_first_push_carries_the_header_and_a_block_needs_a_full_size() [io]
+    let w0 = open_writer(header(true, false, true, 4))
+    let a = lz4write.push(w0, text(1000))
+    test.case("the header and nothing else yet")
+    test.assert_eq_str(bytes.to_hex(a.1), "04224d186440a7")
+    test.assert_eq(lz4write.taken(a.0), 1000)
+    test.assert_eq(lz4write.pending(a.0), 1000)
+    test.case("below a full block, nothing is emitted")
+    let b = lz4write.push(a.0, text(1000))
+    test.assert_eq(bytes.len(b.1), 0)
+    test.assert_eq(lz4write.pending(b.0), 2000)
+    test.case("past it, a block comes out and the rest stays")
+    let c = lz4write.push(b.0, text(70000))
+    test.assert(bytes.len(c.1) > 4)
+    test.assert_eq(lz4write.taken(c.0), 72000)
+    test.assert_eq(lz4write.pending(c.0), 72000 - 65536)
+
+@test
+fn test_the_frame_does_not_depend_on_how_the_content_was_pushed() [io]
+    let data = text(150000)
+    let h = header(false, true, true, 4)
+    let whole = lz4write.push(open_writer(h), data)
+    var w = open_writer(h)
+    var out = bytes.zeros(0)
+    var at = 0
+    while at < 150000
+        let end = if at + 10007 < 150000
+            at + 10007
+        else
+            150000
+        let step = lz4write.push(w, bytes.slice(data, at, end))
+        w = step.0
+        out = out + step.1
+        at = end
+    let tail = match lz4write.close(w)
+        Ok(t)  => t
+        Err(_) => bytes.zeros(0)
+    let tail_whole = match lz4write.close(whole.0)
+        Ok(t)  => t
+        Err(_) => bytes.zeros(0)
+    test.assert(same(out + tail, whole.1 + tail_whole))
+    match lz4read.decompress(out + tail)
+        Ok(b)  => test.assert(same(b, data))
+        Err(e) => test.fail(e.message())
+
+@test
+fn test_every_option_reads_back() [io]
+    let inputs = [bytes.zeros(0), bytes.from_str("a"), text(70000), noise(3000), noise(70000), text(300000)]
+    for ind in [true, false]
+        for bc in [true, false]
+            for cc in [true, false]
+                for code in [4, 5]
+                    for src in inputs
+                        let f = written(src, header(ind, bc, cc, code))
+                        test.case("${bytes.len(src)} bytes, independent ${ind}, block checksum ${bc}, content checksum ${cc}, code ${code}")
+                        test.assert(bytes.len(f) <= lz4write.frame_bound(bytes.len(src), header(ind, bc, cc, code)))
+                        match lz4read.decompress(f)
+                            Ok(b)  => test.assert(same(b, src))
+                            Err(e) => test.fail(e.message())
+
+@test
+fn test_compress_declares_the_content_size() [io]
+    let f = written(bytes.from_str("hello"), lz4frame.default_header())
+    test.assert_eq(ok_size(lz4read.declared_size(f)), 5)
+    match lz4read.decompress(f)
+        Ok(b)  => test.assert_eq_str(bytes.to_str(b), "hello")
+        Err(e) => test.fail(e.message())
+
+fn ok_size(r: Result<Int, Lz4Fault>) -> Int
+    match r
+        Ok(n)  => n
+        Err(_) => -9
+
+@test
+fn test_a_block_that_did_not_shrink_is_stored() [io]
+    let f = written(noise(3000), lz4frame.default_header())
+    test.case("the size field of the only block has the stored bit, and the bytes are the data")
+    let field = bytes.u32_le_at(f, 15) ?? 0
+    test.assert(lz4frame.block_size_of(field).uncompressed)
+    test.assert_eq(lz4frame.block_size_of(field).size, 3000)
+    test.case("a block that shrank does not")
+    let g = written(text(3000), lz4frame.default_header())
+    test.assert(not lz4frame.block_size_of(bytes.u32_le_at(g, 15) ?? 0).uncompressed)
+    test.assert(bytes.len(g) < 200)
+
+@test
+fn test_linked_blocks_compress_better_than_independent_ones() [io]
+    let data = text(200000)
+    let linked = written(data, header(false, false, true, 4))
+    let alone = written(data, header(true, false, true, 4))
+    test.assert(bytes.len(linked) < bytes.len(alone))
+
+@test
+fn test_a_declared_size_the_content_does_not_match_is_refused_at_close() [io]
+    let h = Lz4FrameHeader { block_max: Lz4Max64K, block_independent: true, block_checksum: false,
+                             content_checksum: true, content_size: 10, dictionary_id: 0, header_bytes: 15 }
+    let pushed = lz4write.push(open_writer(h), bytes.from_str("only nine"))
+    match lz4write.close(pushed.0)
+        Ok(_)  => test.fail("a frame that breaks its own declaration was written")
+        Err(f) => test.assert_eq_str(f.message(), "at byte 15: the frame declares 10 content bytes and produced 9")
+    test.case("the right amount closes")
+    let ok = lz4write.push(open_writer(h), bytes.from_str("ten bytes!"))
+    match lz4write.close(ok.0)
+        Ok(tail) =>
+            match lz4read.decompress(ok.1 + tail)
+                Ok(b)  => test.assert_eq_str(bytes.to_str(b), "ten bytes!")
+                Err(e) => test.fail(e.message())
+        Err(e)   => test.fail(e.message())
+
+@test
+fn test_a_dictionary_identifier_is_written_and_demanded() [io]
+    let h = Lz4FrameHeader { block_max: Lz4Max64K, block_independent: true, block_checksum: false,
+                             content_checksum: true, content_size: -1, dictionary_id: 7, header_bytes: 11 }
+    let f = written(bytes.from_str("abc"), h)
+    match lz4read.decompress(f)
+        Ok(_)  => test.fail("a frame that names a dictionary was read without one")
+        Err(e) => test.assert_eq_str(lz4error.fault_name(e), "dictionary-missing")
+    let r = lz4read.with_dictionary(lz4read.reader(), bytes.from_str("a dictionary"))
+    test.assert_eq_str(bytes.to_str(lz4read.feed(r, f).1), "abc")
+
+@test
+fn test_the_frame_bound_counts_every_part() [io]
+    let d = lz4frame.default_header()
+    test.case("an empty frame: header with a size field, end mark, content checksum")
+    test.assert_eq(lz4write.frame_bound(0, d), 4 + 2 + 8 + 1 + 4 + 4)
+    test.assert_eq(lz4write.frame_bound(-5, d), 4 + 2 + 8 + 1 + 4 + 4)
+    test.case("one size field per block")
+    test.assert_eq(lz4write.frame_bound(65536, d), 15 + 4 + 65536 + 4 + 4)
+    test.assert_eq(lz4write.frame_bound(65537, d), 15 + 8 + 65537 + 4 + 4)
+    test.case("block checksums, no content checksum, a dictionary identifier")
+    let h = Lz4FrameHeader { block_max: Lz4Max64K, block_independent: true, block_checksum: true,
+                             content_checksum: false, content_size: -1, dictionary_id: 5, header_bytes: 11 }
+    test.assert_eq(lz4write.frame_bound(100, h), 4 + 2 + 8 + 4 + 1 + 8 + 100 + 4)
+    test.case("a larger block means fewer size fields")
+    let big = header(true, false, true, 7)
+    test.assert_eq(lz4write.frame_bound(1000000, big), 15 + 4 + 1000000 + 4 + 4)
+
+@test
+fn test_a_skippable_frame_is_magic_size_and_content() [io]
+    match lz4write.skippable_frame(3, bytes.from_str("abc"))
+        Ok(f)  => test.assert_eq_str(bytes.to_hex(f), "532a4d1803000000616263")
+        Err(e) => test.fail(e.message())
+    match lz4write.skippable_frame(15, bytes.zeros(0))
+        Ok(f)  => test.assert_eq_str(bytes.to_hex(f), "5f2a4d1800000000")
+        Err(e) => test.fail(e.message())
+    for tag in [-1, 16]
+        match lz4write.skippable_frame(tag, bytes.zeros(0))
+            Ok(_)  => test.fail("tag ${tag} was accepted")
+            Err(f) => test.assert_eq_str(f.message(), "the parameter ${tag} is out of range")
+    test.case("the reader passes over it and keeps it")
+    let sk = match lz4write.skippable_frame(9, bytes.from_str("index"))
+        Ok(f)  => f
+        Err(_) => bytes.zeros(0)
+    let r = lz4read.feed(lz4read.reader(), sk + written(bytes.from_str("x"), lz4frame.default_header()))
+    test.assert_eq_str(bytes.to_str(r.1), "x")
+    match lz4read.last_skippable(r.0)
+        Some(s) =>
+            test.assert_eq(s.tag, 9)
+            test.assert_eq_str(bytes.to_str(s.content), "index")
+        None    => test.fail("the skippable frame was dropped")

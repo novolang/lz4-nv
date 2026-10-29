@@ -1,0 +1,104 @@
+// lz4error_tests.nv — the fault type: positions, names, messages, and
+// the two questions a caller asks of a fault.
+
+use std.test
+use lz4error
+
+fn every() -> [Lz4Fault]
+    [Lz4BadMagic(1), Lz4BadVersion(2, 3), Lz4ReservedBitSet(4), Lz4BadHeaderChecksum(5, 6, 7),
+     Lz4BadBlockMaxSize(8, 2), Lz4BlockTooLarge(9, 10, 11), Lz4ZeroOffset(12),
+     Lz4OffsetTooLarge(13, 300, 200), Lz4OutputFull(14, 1024), Lz4BadBlockEnd(15),
+     Lz4BadBlockChecksum(16, 17, 18), Lz4BadContentChecksum(19, 20, 21),
+     Lz4ContentSizeMismatch(22, 100, 99), Lz4DictionaryMissing(23, 7), Lz4TruncatedStream(24),
+     Lz4TrailingBytes(25), Lz4LegacyUnsupported(26), Lz4SourceFailed(IoTimedOut), Lz4BadParameter(27)]
+
+@test
+fn test_every_fault_reports_its_offset_except_two() [io]
+    let want = [1, 2, 4, 5, 8, 9, 12, 13, 14, 15, 16, 19, 22, 23, 24, 25, 26, -1, -1]
+    var i = 0
+    for f in every()
+        test.assert_eq(lz4error.offset_of(f), want[i])
+        i = i + 1
+    test.assert_eq(i, 19)
+
+@test
+fn test_names_are_hyphenated_lowercase_and_distinct() [io]
+    let names = ["bad-magic", "bad-version", "reserved-bit-set", "bad-header-checksum",
+                 "bad-block-max-size", "block-too-large", "zero-offset", "offset-too-large",
+                 "output-full", "bad-block-end", "bad-block-checksum", "bad-content-checksum",
+                 "content-size-mismatch", "dictionary-missing", "truncated-stream",
+                 "trailing-bytes", "legacy-unsupported", "source-failed", "bad-parameter"]
+    var i = 0
+    for f in every()
+        test.assert_eq_str(lz4error.fault_name(f), names[i])
+        i = i + 1
+
+@test
+fn test_a_message_leads_with_the_offset_when_there_is_one() [io]
+    test.assert_eq_str(Lz4ZeroOffset(4096).message(), "at byte 4096: a match offset of zero")
+    test.assert_eq_str(Lz4OffsetTooLarge(7, 300, 200).message(),
+        "at byte 7: a match reaches back 300 bytes, only 200 are available")
+    test.assert_eq_str(Lz4BadParameter(21).message(), "the parameter 21 is out of range")
+    test.assert_eq_str(Lz4SourceFailed(IoTimedOut).message(), "the input stream failed: timed out")
+    test.case("every fault has a sentence")
+    for f in every()
+        test.assert(str.len(f.message()) > 10)
+
+@test
+fn test_each_message_names_its_numbers() [io]
+    test.assert_eq_str(Lz4BadVersion(4, 2).message(), "at byte 4: unsupported frame version 2, want 1")
+    test.assert_eq_str(Lz4BadHeaderChecksum(6, 1, 2).message(),
+        "at byte 6: the frame descriptor checksum is 1, computed 2")
+    test.assert_eq_str(Lz4BadBlockMaxSize(5, 3).message(),
+        "at byte 5: the block maximum size code 3 is reserved, want 4 to 7")
+    test.assert_eq_str(Lz4BlockTooLarge(0, 9, 8).message(),
+        "at byte 0: a block of 9 bytes exceeds the 8 the frame allows")
+    test.assert_eq_str(Lz4OutputFull(3, 64).message(), "at byte 3: the output would exceed its capacity of 64 bytes")
+    test.assert_eq_str(Lz4BadBlockChecksum(1, 2, 3).message(), "at byte 1: the block checksum is 2, computed 3")
+    test.assert_eq_str(Lz4BadContentChecksum(1, 2, 3).message(), "at byte 1: the content checksum is 2, computed 3")
+    test.assert_eq_str(Lz4ContentSizeMismatch(1, 9, 8).message(),
+        "at byte 1: the frame declares 9 content bytes and produced 8")
+    test.assert_eq_str(Lz4DictionaryMissing(1, 5).message(),
+        "at byte 1: the frame needs dictionary 5, which was not supplied")
+    test.assert_eq_str(Lz4BadMagic(0).message(),
+        "at byte 0: not an LZ4 frame: the magic number is none of the three the format defines")
+    test.assert_eq_str(Lz4ReservedBitSet(4).message(), "at byte 4: a reserved bit is set in the frame descriptor")
+    test.assert_eq_str(Lz4BadBlockEnd(4).message(), "at byte 4: the block breaks the end-of-block rules")
+    test.assert_eq_str(Lz4TruncatedStream(4).message(), "at byte 4: the stream ends inside a frame")
+    test.assert_eq_str(Lz4TrailingBytes(4).message(), "at byte 4: bytes follow the last frame")
+    test.assert_eq_str(Lz4LegacyUnsupported(0).message(), "at byte 0: the legacy frame format is not supported")
+
+@test
+fn test_only_two_faults_are_incomplete() [io]
+    var found = 0
+    for f in every()
+        if lz4error.is_incomplete(f)
+            found = found + 1
+    test.assert_eq(found, 2)
+    test.assert(lz4error.is_incomplete(Lz4TruncatedStream(0)))
+    test.assert(lz4error.is_incomplete(Lz4SourceFailed(IoTimedOut)))
+    test.assert(not lz4error.is_incomplete(Lz4BadMagic(0)))
+
+@test
+fn test_corruption_is_not_a_caller_mistake_or_a_missing_input() [io]
+    test.case("damaged bytes")
+    test.assert(lz4error.is_corrupt(Lz4BadMagic(0)))
+    test.assert(lz4error.is_corrupt(Lz4BadVersion(0, 2)))
+    test.assert(lz4error.is_corrupt(Lz4ReservedBitSet(0)))
+    test.assert(lz4error.is_corrupt(Lz4BadHeaderChecksum(0, 1, 2)))
+    test.assert(lz4error.is_corrupt(Lz4BadBlockMaxSize(0, 1)))
+    test.assert(lz4error.is_corrupt(Lz4BlockTooLarge(0, 2, 1)))
+    test.assert(lz4error.is_corrupt(Lz4ZeroOffset(0)))
+    test.assert(lz4error.is_corrupt(Lz4OffsetTooLarge(0, 2, 1)))
+    test.assert(lz4error.is_corrupt(Lz4BadBlockEnd(0)))
+    test.assert(lz4error.is_corrupt(Lz4BadBlockChecksum(0, 1, 2)))
+    test.assert(lz4error.is_corrupt(Lz4BadContentChecksum(0, 1, 2)))
+    test.assert(lz4error.is_corrupt(Lz4ContentSizeMismatch(0, 1, 2)))
+    test.case("not damaged: a buffer that is too small, a missing dictionary, a short stream, the caller's choices")
+    test.assert(not lz4error.is_corrupt(Lz4OutputFull(0, 8)))
+    test.assert(not lz4error.is_corrupt(Lz4DictionaryMissing(0, 1)))
+    test.assert(not lz4error.is_corrupt(Lz4TruncatedStream(0)))
+    test.assert(not lz4error.is_corrupt(Lz4TrailingBytes(0)))
+    test.assert(not lz4error.is_corrupt(Lz4LegacyUnsupported(0)))
+    test.assert(not lz4error.is_corrupt(Lz4SourceFailed(IoTimedOut)))
+    test.assert(not lz4error.is_corrupt(Lz4BadParameter(1)))
