@@ -35,6 +35,7 @@
 // against a failing disk or a truncated download, and the format's
 // specification says exactly that much.
 
+use std.bits
 use std.bytes
 use std.int
 
@@ -130,15 +131,15 @@ pub fn feed(h: Lz4Xxh32, chunk: Bytes) -> Lz4Xxh32
 pub fn finish(h: Lz4Xxh32) -> Int
     var acc = mask(h.seed + PRIME5)
     if h.total >= STRIPE
-        acc = mask(rotl(h.v1, 1) + rotl(h.v2, 7) + rotl(h.v3, 12) + rotl(h.v4, 18))
+        acc = mask(bits.rotate_left32(h.v1, 1) + bits.rotate_left32(h.v2, 7) + bits.rotate_left32(h.v3, 12) + bits.rotate_left32(h.v4, 18))
     acc = mask(acc + h.total)
     let n = bytes.len(h.tail)
     var i = 0
     while i + 4 <= n
-        acc = mul(rotl(mask(acc + mul(word_at(h.tail, i), PRIME3)), 17), PRIME4)
+        acc = mul(bits.rotate_left32(mask(acc + mul(word_at(h.tail, i), PRIME3)), 17), PRIME4)
         i = i + 4
     while i < n
-        acc = mul(rotl(mask(acc + mul(bytes.byte_at(h.tail, i) ?? 0, PRIME5)), 11), PRIME1)
+        acc = mul(bits.rotate_left32(mask(acc + mul(bytes.byte_at(h.tail, i) ?? 0, PRIME5)), 11), PRIME1)
         i = i + 1
     acc = mul(acc ^ (acc >>> 15), PRIME2)
     acc = mul(acc ^ (acc >>> 13), PRIME3)
@@ -223,10 +224,6 @@ const STRIPE = 16
 fn mask(x: Int) -> Int
     x & 0xFFFFFFFF
 
-// Rotate a 32-bit word left by `n`, 1 ..= 31.
-fn rotl(x: Int, n: Int) -> Int
-    mask((x << n) | (x >>> (32 - n)))
-
 // The product of two 32-bit words modulo 2^32.  The full product does
 // not fit an `Int`, so the multiplication wraps and only the low half is
 // kept.
@@ -235,7 +232,7 @@ fn mul(a: Int, b: Int) -> Int
 
 // One lane step: add the input times PRIME2, rotate by 13, times PRIME1.
 fn lane(acc: Int, input: Int) -> Int
-    mul(rotl(mask(acc + mul(input, PRIME2)), 13), PRIME1)
+    mul(bits.rotate_left32(mask(acc + mul(input, PRIME2)), 13), PRIME1)
 
 // The little-endian 32-bit word at `off`.
 fn word_at(b: Bytes, off: Int) -> Int

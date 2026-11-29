@@ -4,6 +4,12 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- `lz4xxh` calls `bits.rotate_left32` in place of its private `rotl`, 3 lines.  No signature of the package and no answer changed.  The package needs novo-lang 0.26.3 or later, the release that carries `bits.rotate_left32`.
+
 ## 0.1.0 — 2026-10-29
 
 The LZ4 block and frame formats, with the interface of 0.0.3 and the changes
