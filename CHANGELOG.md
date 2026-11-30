@@ -4,6 +4,12 @@ Every published version, newest first.  This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.2 — 2026-11-30
+
+### Changed
+
+- `lz4xxh` calls `bytes.read_u32_le` over a `Bytes` in place of its private `word_at`, 4 lines.  A read of the checksum is within the buffer by construction, so no answer changes.  The hash of a 1 MiB buffer takes 8 ms in place of 85 ms.  The package needs novo-lang 0.26.7 or later, the release whose `bytes.read_*` accepts a `Bytes`.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

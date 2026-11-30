@@ -109,10 +109,10 @@ pub fn feed(h: Lz4Xxh32, chunk: Bytes) -> Lz4Xxh32
     var v4 = h.v4
     for i in 0..stripes
         let o = i * STRIPE
-        v1 = lane(v1, word_at(data, o))
-        v2 = lane(v2, word_at(data, o + 4))
-        v3 = lane(v3, word_at(data, o + 8))
-        v4 = lane(v4, word_at(data, o + 12))
+        v1 = lane(v1, bytes.read_u32_le(data, o))
+        v2 = lane(v2, bytes.read_u32_le(data, o + 4))
+        v3 = lane(v3, bytes.read_u32_le(data, o + 8))
+        v4 = lane(v4, bytes.read_u32_le(data, o + 12))
     Lz4Xxh32 { v1: v1, v2: v2, v3: v3, v4: v4, tail: bytes.slice(data, stripes * STRIPE, n),
                total: h.total + bytes.len(chunk), seed: h.seed }
 
@@ -136,7 +136,7 @@ pub fn finish(h: Lz4Xxh32) -> Int
     let n = bytes.len(h.tail)
     var i = 0
     while i + 4 <= n
-        acc = mul(bits.rotate_left32(mask(acc + mul(word_at(h.tail, i), PRIME3)), 17), PRIME4)
+        acc = mul(bits.rotate_left32(mask(acc + mul(bytes.read_u32_le(h.tail, i), PRIME3)), 17), PRIME4)
         i = i + 4
     while i < n
         acc = mul(bits.rotate_left32(mask(acc + mul(bytes.byte_at(h.tail, i) ?? 0, PRIME5)), 11), PRIME1)
@@ -233,7 +233,3 @@ fn mul(a: Int, b: Int) -> Int
 // One lane step: add the input times PRIME2, rotate by 13, times PRIME1.
 fn lane(acc: Int, input: Int) -> Int
     mul(bits.rotate_left32(mask(acc + mul(input, PRIME2)), 13), PRIME1)
-
-// The little-endian 32-bit word at `off`.
-fn word_at(b: Bytes, off: Int) -> Int
-    bytes.u32_le_at(b, off) ?? 0
